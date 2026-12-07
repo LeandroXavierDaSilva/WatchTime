@@ -363,6 +363,7 @@ export default function App() {
 
   const [avatarUrl, setAvatarUrl] = useState('');
   
+  // Estados para edição do nome de usuário
   const [isEditingName, setIsEditingName] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [isUpdatingName, setIsUpdatingName] = useState(false);
@@ -395,7 +396,7 @@ export default function App() {
   const [rooms, setRooms] = useState([]);
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [roomMovies, setRoomMovies] = useState([]);
-  const [roomMembersData, setRoomMembersData] = useState([]);
+  const [roomMembersData, setRoomMembersData] = useState([]); // Membros reais da sala aberta
   const [newRoomName, setNewRoomName] = useState('');
   const [joinRoomCode, setJoinRoomCode] = useState('');
   const [roomMovieSearch, setRoomMovieSearch] = useState(''); 
@@ -418,11 +419,13 @@ export default function App() {
   const [roomGenreFilter, setRoomGenreFilter] = useState('');
   const [roomRatingFilter, setRoomRatingFilter] = useState(0);
 
+  // Ref para acompanhar a sala atual ativa sem recriar o hook Realtime
   const currentRoomId = useRef(null);
   useEffect(() => {
     currentRoomId.current = selectedRoom?.id;
   }, [selectedRoom]);
 
+  // Corrige o fundo branco no celular (overscroll)
   useEffect(() => {
     document.body.classList.add('bg-slate-950');
     return () => document.body.classList.remove('bg-slate-950');
@@ -435,6 +438,9 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
+  // ----------------------------------------------------
+  // SUPABASE REALTIME (TEMPO REAL)
+  // ----------------------------------------------------
   useEffect(() => {
     if (!session || !supabase) return;
 
@@ -461,6 +467,7 @@ export default function App() {
       supabase.removeChannel(channel);
     };
   }, [session]);
+  // ----------------------------------------------------
 
   const fetchDiary = async (userId) => {
     let { data: dData, error } = await supabase.from('diary').select('*').eq('user_id', userId).order('created_at', { ascending: false });
@@ -884,6 +891,7 @@ export default function App() {
       showToast(`Não foi possível salvar: ${e.message}`, 'error');
     }
   };
+
 
   const fetchRooms = async () => {
     const { data: mData, error } = await supabase
@@ -1731,6 +1739,7 @@ export default function App() {
                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 md:gap-6">
                        {finalDiary.map(entry => (
                          <div key={entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
+                           {/* AQUI ESTÁ O AJUSTE EXATO IGUAL ÀS SALAS */}
                            <div className="w-full sm:w-40 md:w-48 shrink-0 relative aspect-[2/3]">
                               {entry.poster_path && <img src={`${IMG_URL}${entry.poster_path}`} className="w-full h-full object-cover border-b sm:border-b-0 sm:border-r border-slate-800" />}
                               <div className="absolute top-2 left-2 bg-rose-600 text-white text-xs font-bold px-2 py-1 rounded shadow flex items-center gap-1 z-10">
@@ -1786,43 +1795,47 @@ export default function App() {
 
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-2 md:p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl max-h-[90vh] rounded-2xl overflow-y-auto relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
+          <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl h-[95vh] md:h-[90vh] rounded-2xl overflow-hidden relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
             <button onClick={() => setIsModalOpen(false)} className="absolute top-4 right-4 bg-black/60 hover:bg-rose-600 text-white p-2 rounded-full transition z-20"><X size={20} /></button>
             {!selectedMovie ? <div className="p-12 w-full text-center text-slate-400 flex items-center justify-center">Carregando detalhes...</div> : (
               <>
-                {/* Coluna 1: Informações do Filme */}
-                <div className="w-full md:w-2/3 lg:w-3/4 p-5 md:p-6 flex flex-col gap-6 order-1 md:order-2">
+                <div className="w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-r border-slate-800 overflow-y-auto shrink-0">
+                  <img src={`${IMG_URL}${selectedMovie.poster_path}`} className="w-32 md:w-full rounded-lg shadow-lg mb-6 object-cover hidden md:block" />
                   
-                  {/* Cabeçalho Compacto Lado a Lado APENAS no Mobile */}
-                  <div className="flex gap-4 items-start md:hidden pr-8">
-                    {selectedMovie.poster_path && (
-                      <img 
-                        src={`${IMG_URL}${selectedMovie.poster_path}`} 
-                        alt={selectedMovie.title} 
-                        className="w-28 sm:w-32 rounded-lg shadow-lg object-cover shrink-0" 
-                      />
-                    )}
-                    <div className="flex-1 min-w-0">
-                      <h2 className="text-2xl font-extrabold text-white leading-tight mb-1">{selectedMovie.title}</h2>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 mb-2">
-                        <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
-                        <div className="flex items-center gap-1 bg-yellow-500/10 text-yellow-500 px-2 py-0.5 rounded border border-yellow-500/20">
-                          <Star size={10} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span>
-                        </div>
+                  <button onClick={toggleWatchlist} className={`mb-6 w-full font-medium py-3 px-4 rounded-xl transition-all flex items-center justify-center gap-2 shadow-sm border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
+                    <Bookmark size={18} className={watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? "fill-rose-500" : ""} /> 
+                    {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista Pessoal' : 'Salvar na Lista'}
+                  </button>
+                  
+                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800">
+                    <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3 text-center border-b border-slate-700 pb-2">{currentView === 'rooms' ? 'Sua Avaliação na Sala' : 'Registrar no Diário'}</h3>
+                    <div className="mb-3">
+                      <label className="block text-xs text-slate-400 mb-1 text-center">Sua Nota</label>
+                      <div className="flex justify-center gap-2">
+                        {[1, 2, 3, 4, 5].map(star => <button key={star} type="button" onClick={() => setRating(star)} className="focus:outline-none"><Star size={28} className={star <= rating ? 'fill-yellow-500 text-yellow-500' : 'text-slate-600'} /></button>)}
                       </div>
-                      <p className="text-xs text-rose-400 font-medium mb-3 line-clamp-2">{selectedMovie.genres?.map(g => g.name).join(', ')}</p>
-                      
-                      <button onClick={toggleWatchlist} className={`w-full font-medium py-2 px-3 rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
-                        <Bookmark size={14} className={watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? "fill-rose-500" : ""} /> 
-                        {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista' : '+ Minha Lista'}
-                      </button>
                     </div>
+                    <div className="mb-3">
+                      <label className="block text-xs text-slate-400 mb-1">Data que assistiu</label>
+                      <input type="date" value={dateWatched} onChange={(e) => setDateWatched(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600" />
+                    </div>
+                    <div className="mb-3">
+                      <label className="block text-xs text-slate-400 mb-1">Onde assistiu?</label>
+                      <select value={platform} onChange={(e) => setPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600">
+                        <option value="">Selecione...</option><option value="Cinema">Cinema</option><option value="Netflix">Netflix</option><option value="Prime Video">Prime Video</option><option value="Max">Max</option><option value="Disney+">Disney+</option><option value="Mídia Física">Mídia Física / Outro</option>
+                      </select>
+                    </div>
+                    <div className="mb-3">
+                      <label className="block text-xs text-slate-400 mb-1">Sua resenha (Opcional)</label>
+                      <textarea value={review} onChange={(e) => setReview(e.target.value)} placeholder="O que achou do filme?" className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-white text-sm focus:outline-none focus:border-rose-600 resize-none h-20" />
+                    </div>
+                    <button onClick={saveToDiary} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-lg text-sm transition">Salvar Avaliação</button>
                   </div>
-
+                </div>
+                <div className="w-full md:w-2/3 lg:w-3/4 p-6 overflow-y-auto flex flex-col gap-6">
                   <div>
-                    {/* Título normal APENAS no Desktop */}
-                    <h2 className="hidden md:block text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
-                    <div className="hidden md:flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
+                    <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
+                    <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
                       <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span><span>•</span>
                       <span className="bg-slate-800 px-3 py-1 rounded-full border border-slate-700">{selectedMovie.genres?.map(g => g.name).join(', ')}</span>
                       <div className="flex items-center gap-1 ml-auto bg-yellow-500/10 text-yellow-500 px-3 py-1 rounded-full border border-yellow-500/20">
@@ -1859,55 +1872,6 @@ export default function App() {
                            <iframe className="w-full h-full absolute inset-0" src={`https://www.youtube.com/embed/${selectedMovie.videos.results.find(v => v.site === 'YouTube' && v.type === 'Trailer').key}?autoplay=0`} allowFullScreen></iframe>
                         ) : <div className="w-full h-full flex items-center justify-center text-slate-500 bg-slate-900">Trailer indisponível no TMDB.</div>}
                       </div>
-                  </div>
-                </div>
-
-                {/* Coluna 2: Formulário de Avaliação (E Pôster no Desktop) */}
-                <div className="w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-t md:border-t-0 md:border-r border-slate-800 shrink-0 order-2 md:order-1 overflow-hidden">
-                  
-                  {/* Pôster exibido APENAS no Desktop */}
-                  {selectedMovie.poster_path && (
-                    <img 
-                      src={`${IMG_URL}${selectedMovie.poster_path}`} 
-                      alt={selectedMovie.title} 
-                      className="w-full rounded-lg shadow-lg mb-6 object-cover hidden md:block" 
-                    />
-                  )}
-                  
-                  {/* Botão de salvar na lista APENAS no Desktop */}
-                  <button onClick={toggleWatchlist} className={`hidden md:flex mb-6 w-full font-medium py-3 px-4 rounded-xl transition-all items-center justify-center gap-2 shadow-sm border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
-                    <Bookmark size={18} className={watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? "fill-rose-500" : ""} /> 
-                    {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista Pessoal' : 'Salvar na Lista'}
-                  </button>
-                  
-                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 box-border overflow-hidden">
-                    <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3 text-center border-b border-slate-700 pb-2">{currentView === 'rooms' ? 'Sua Avaliação na Sala' : 'Registrar no Diário'}</h3>
-                    <div className="mb-3">
-                      <label className="block text-xs text-slate-400 mb-1 text-center">Sua Nota</label>
-                      <div className="flex justify-center gap-2">
-                        {[1, 2, 3, 4, 5].map(star => <button key={star} type="button" onClick={() => setRating(star)} className="focus:outline-none"><Star size={28} className={star <= rating ? 'fill-yellow-500 text-yellow-500' : 'text-slate-600'} /></button>)}
-                      </div>
-                    </div>
-                    <div className="mb-3 w-full min-w-0 overflow-hidden">
-                      <label className="block text-xs text-slate-400 mb-1">Data que assistiu</label>
-                      <input 
-                        type="date" 
-                        value={dateWatched} 
-                        onChange={(e) => setDateWatched(e.target.value)} 
-                        className="w-full max-w-full min-w-0 block bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600 box-border appearance-none" 
-                      />
-                    </div>
-                    <div className="mb-3">
-                      <label className="block text-xs text-slate-400 mb-1">Onde assistiu?</label>
-                      <select value={platform} onChange={(e) => setPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600">
-                        <option value="">Selecione...</option><option value="Cinema">Cinema</option><option value="Netflix">Netflix</option><option value="Prime Video">Prime Video</option><option value="Max">Max</option><option value="Disney+">Disney+</option><option value="Mídia Física">Mídia Física / Outro</option>
-                      </select>
-                    </div>
-                    <div className="mb-3">
-                      <label className="block text-xs text-slate-400 mb-1">Sua resenha (Opcional)</label>
-                      <textarea value={review} onChange={(e) => setReview(e.target.value)} placeholder="O que achou do filme?" className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-white text-sm focus:outline-none focus:border-rose-600 resize-none h-20" />
-                    </div>
-                    <button onClick={saveToDiary} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-lg text-sm transition">Salvar Avaliação</button>
                   </div>
                 </div>
               </>
