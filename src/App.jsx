@@ -1834,26 +1834,32 @@ export default function App() {
                 </div>
                 <div className="order-1 md:order-2 w-full md:w-2/3 lg:w-3/4 p-5 md:p-6 md:overflow-y-auto flex flex-col gap-6">
                   <div>
-                    {/* Cabeçalho compacto no Mobile com Pôster à esquerda */}
-                    <div className="flex gap-4 items-start md:hidden mb-5 pr-8">
+                    {/* Cabeçalho compacto no Mobile com Pôster proporcional alinhado ao botão */}
+                    <div className="flex gap-4 items-stretch md:hidden mb-5">
                       {selectedMovie.poster_path && (
-                        <img
-                          src={`${IMG_URL}${selectedMovie.poster_path}`}
-                          alt={selectedMovie.title}
-                          className="w-24 sm:w-28 aspect-[2/3] rounded-lg shadow-lg object-cover shrink-0 border border-slate-800"
-                        />
-                      )}
-                      <div className="flex-1 min-w-0">
-                        <h2 className="text-2xl font-extrabold text-white leading-tight mb-1.5">{selectedMovie.title}</h2>
-                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 mb-2">
-                          <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
-                          <div className="flex items-center gap-1 bg-yellow-500/10 text-yellow-500 px-2 py-0.5 rounded-md border border-yellow-500/20">
-                            <Star size={11} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span>
-                          </div>
+                        <div className="w-28 shrink-0 rounded-lg overflow-hidden shadow-lg border border-slate-800 bg-slate-950">
+                          <img
+                            src={`${IMG_URL}${selectedMovie.poster_path}`}
+                            alt={selectedMovie.title}
+                            className="w-full h-full object-cover"
+                          />
                         </div>
-                        <p className="text-xs text-rose-400 font-medium mb-3 leading-snug">
-                          {selectedMovie.genres?.map(g => g.name).join(', ')}
-                        </p>
+                      )}
+                      <div className="flex-1 min-w-0 flex flex-col justify-between">
+                        <div>
+                          <h2 className="text-xl font-extrabold text-white leading-tight mb-1.5 pr-10 line-clamp-3">
+                            {selectedMovie.title}
+                          </h2>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 mb-2">
+                            <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
+                            <div className="flex items-center gap-1 bg-yellow-500/10 text-yellow-500 px-2 py-0.5 rounded-md border border-yellow-500/20">
+                              <Star size={11} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span>
+                            </div>
+                          </div>
+                          <p className="text-xs text-rose-400 font-medium mb-3 leading-snug line-clamp-2">
+                            {selectedMovie.genres?.map(g => g.name).join(', ')}
+                          </p>
+                        </div>
                         <button
                           onClick={toggleWatchlist}
                           className={`w-full font-medium py-2 px-3 rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}
