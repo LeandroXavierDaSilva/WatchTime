@@ -1795,11 +1795,11 @@ export default function App() {
 
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-2 md:p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl h-[95vh] md:h-[90vh] rounded-2xl overflow-hidden relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
+          <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl max-h-[95vh] md:h-[90vh] rounded-2xl overflow-y-auto md:overflow-hidden relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
             <button onClick={() => setIsModalOpen(false)} className="absolute top-4 right-4 bg-black/60 hover:bg-rose-600 text-white p-2 rounded-full transition z-20"><X size={20} /></button>
             {!selectedMovie ? <div className="p-12 w-full text-center text-slate-400 flex items-center justify-center">Carregando detalhes...</div> : (
               <>
-                <div className="w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-r border-slate-800 overflow-y-auto shrink-0">
+                <div className="order-2 md:order-1 w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-t md:border-t-0 md:border-r border-slate-800 md:overflow-y-auto shrink-0">
                   <img src={`${IMG_URL}${selectedMovie.poster_path}`} className="w-32 md:w-full rounded-lg shadow-lg mb-6 object-cover hidden md:block" />
                   
                   <button onClick={toggleWatchlist} className={`mb-6 w-full font-medium py-3 px-4 rounded-xl transition-all flex items-center justify-center gap-2 shadow-sm border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
@@ -1817,7 +1817,7 @@ export default function App() {
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Data que assistiu</label>
-                      <input type="date" value={dateWatched} onChange={(e) => setDateWatched(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600" />
+                      <input type="date" value={dateWatched} onChange={(e) => setDateWatched(e.target.value)} className="w-full max-w-full min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600" />
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Onde assistiu?</label>
@@ -1832,9 +1832,9 @@ export default function App() {
                     <button onClick={saveToDiary} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-lg text-sm transition">Salvar Avaliação</button>
                   </div>
                 </div>
-                <div className="w-full md:w-2/3 lg:w-3/4 p-6 overflow-y-auto flex flex-col gap-6">
+                <div className="order-1 md:order-2 w-full md:w-2/3 lg:w-3/4 p-6 md:overflow-y-auto flex flex-col gap-6">
                   <div>
-                    <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
+                    <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white pr-10 md:pr-0">{selectedMovie.title}</h2>
                     <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
                       <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span><span>•</span>
                       <span className="bg-slate-800 px-3 py-1 rounded-full border border-slate-700">{selectedMovie.genres?.map(g => g.name).join(', ')}</span>
