@@ -31,6 +31,12 @@ const AI_TEMPLATES = ['Porque você assistiu a', 'Como você assistiu a', 'Porqu
 
 const norm = (v) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
+const cleanSearchTitle = (text) =>
+  String(text || '')
+    .replace(/[,:;!?()[\]{}"'“”‘’–—-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
 const COUNTRY_ALIASES = {
   brasil: 'brasil', brasileiro: 'brasil', coreano: 'coreia', coreia: 'coreia', korea: 'coreia', dorama: 'coreia', doramas: 'coreia',
   espanhol: 'espanha', espanha: 'espanha', frances: 'franca', franca: 'franca', japao: 'japao', japones: 'japao',
@@ -511,21 +517,30 @@ export default function App() {
         };
         const cMap = { 'brasil': 'BR', 'brasileiro': 'BR', 'coreano': 'KR', 'coreia': 'KR', 'korea': 'KR', 'espanhol': 'ES', 'espanha': 'ES', 'frances': 'FR', 'frança': 'FR', 'japao': 'JP', 'japones': 'JP', 'americano': 'US', 'eua': 'US' };
         
-        const isDorama = q.includes('dorama') || q.includes('doramas');
-        const providerId = Object.keys(pMap).find(k => q.includes(k)) ? pMap[Object.keys(pMap).find(k => q.includes(k))] : null;
-        const genreId = Object.keys(gMap).find(k => q.includes(k)) ? gMap[Object.keys(gMap).find(k => q.includes(k))] : null;
-        const countryCode = Object.keys(cMap).find(k => q.includes(k)) ? cMap[Object.keys(cMap).find(k => q.includes(k))] : (isDorama ? 'KR' : null);
+        const hasWord = (text, word) => new RegExp(`(^|[^a-zA-ZÀ-ÿ0-9])${word}([^a-zA-ZÀ-ÿ0-9]|$)`, 'i').test(text);
+        const removeWord = (text, word) => text.replace(new RegExp(`(^|[^a-zA-ZÀ-ÿ0-9])${word}([^a-zA-ZÀ-ÿ0-9]|$)`, 'gi'), ' ');
+
+        const isDorama = hasWord(q, 'dorama') || hasWord(q, 'doramas');
+        const matchedProviderKey = Object.keys(pMap).find(k => hasWord(q, k));
+        const matchedGenreKey = Object.keys(gMap).find(k => hasWord(q, k));
+        const matchedCountryKey = Object.keys(cMap).find(k => hasWord(q, k));
+
+        const providerId = matchedProviderKey ? pMap[matchedProviderKey] : null;
+        const genreId = matchedGenreKey ? gMap[matchedGenreKey] : null;
+        const countryCode = matchedCountryKey ? cMap[matchedCountryKey] : (isDorama ? 'KR' : null);
 
         let finalMovies = [];
-        let cleanQuery = q;
-        if (year) cleanQuery = cleanQuery.replace(year, '');
-        if (isDorama) cleanQuery = cleanQuery.replace('doramas', '').replace('dorama', '');
-        Object.keys(pMap).forEach(k => { if(cleanQuery.includes(k)) cleanQuery = cleanQuery.replace(k, ''); });
-        Object.keys(gMap).forEach(k => { if(cleanQuery.includes(k)) cleanQuery = cleanQuery.replace(k, ''); });
-        Object.keys(cMap).forEach(k => { if(cleanQuery.includes(k)) cleanQuery = cleanQuery.replace(k, ''); });
-        cleanQuery = cleanQuery.trim();
+        let cleanFilterQuery = q;
+        if (year) cleanFilterQuery = cleanFilterQuery.replace(year, ' ');
+        if (isDorama) cleanFilterQuery = removeWord(removeWord(cleanFilterQuery, 'doramas'), 'dorama');
+        if (matchedProviderKey) cleanFilterQuery = removeWord(cleanFilterQuery, matchedProviderKey);
+        if (matchedGenreKey) cleanFilterQuery = removeWord(cleanFilterQuery, matchedGenreKey);
+        if (matchedCountryKey) cleanFilterQuery = removeWord(cleanFilterQuery, matchedCountryKey);
+        cleanFilterQuery = cleanSearchTitle(cleanFilterQuery);
 
-        if (providerId || genreId || countryCode || (year && cleanQuery.length < 3)) {
+        const isFilterOnlySearch = (providerId || genreId || countryCode || year) && cleanFilterQuery.length === 0;
+
+        if (isFilterOnlySearch) {
           let url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&sort_by=popularity.desc`;
           if (year) url += `&primary_release_year=${year}`;
           if (providerId) url += `&with_watch_providers=${providerId}&watch_region=BR`;
@@ -534,11 +549,12 @@ export default function App() {
           
           const res = await fetch(url);
           const data = await res.json();
-          finalMovies = data.results;
+          finalMovies = data.results || [];
         } else {
-          const res = await fetch(`${BASE_URL}/search/multi?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(searchQuery)}`);
+          const normalizedQuery = cleanSearchTitle(searchQuery) || searchQuery.trim();
+          const res = await fetch(`${BASE_URL}/search/multi?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(normalizedQuery)}`);
           const data = await res.json();
-          data.results.forEach(item => {
+          (data.results || []).forEach(item => {
             if (item.media_type === 'movie') finalMovies.push(item);
             else if (item.media_type === 'person' && item.known_for) {
               finalMovies.push(...item.known_for.filter(kf => kf.media_type === 'movie'));
@@ -606,17 +622,18 @@ export default function App() {
     const delayDebounceFn = setTimeout(async () => {
       if (roomMovieSearch.trim().length >= 2) {
         try {
-          let searchUrl = `${BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(roomMovieSearch)}`;
+          const normalizedQuery = cleanSearchTitle(roomMovieSearch) || roomMovieSearch.trim();
+          let searchUrl = `${BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(normalizedQuery)}`;
           if (roomMovieSearch.toLowerCase().includes('dorama')) {
               searchUrl = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&with_origin_country=KR`;
           }
 
           const res = await fetch(searchUrl);
           const data = await res.json();
-          const top5 = data.results.slice(0, 5);
+          const topResults = (data.results || []).slice(0, 8);
           
           const detailedResults = await Promise.all(
-            top5.map(async (m) => {
+            topResults.map(async (m) => {
               const dRes = await fetch(`${BASE_URL}/movie/${m.id}?api_key=${TMDB_API_KEY}&language=pt-BR&append_to_response=credits`);
               return await dRes.json();
             })
@@ -1377,7 +1394,7 @@ export default function App() {
                   <input type="text" value={roomMovieSearch} onChange={(e) => setRoomMovieSearch(e.target.value)} placeholder="Pesquise o filme que você deseja adicionar na sala compartilhada..." className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-rose-600" />
                   
                   {roomMovieSuggestions.length > 0 && (
-                     <div className="absolute top-full left-0 right-0 mt-2 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl z-50 overflow-hidden">
+                     <div className="absolute top-full left-0 right-0 mt-2 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl z-50 max-h-96 overflow-y-auto">
                         {roomMovieSuggestions.map(movie => (
                            <div key={movie.id} onClick={() => openModal(movie.id)} className="flex items-start gap-4 p-4 hover:bg-slate-700 cursor-pointer transition-colors border-b border-slate-700/50 last:border-0">
                               {movie.poster_path ? <img src={`${IMG_URL}${movie.poster_path}`} className="w-12 h-16 object-cover rounded shadow" /> : <div className="w-12 h-16 bg-slate-900 rounded flex items-center justify-center"><Clapperboard size={16}/></div>}
@@ -1739,7 +1756,6 @@ export default function App() {
                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 md:gap-6">
                        {finalDiary.map(entry => (
                          <div key={entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
-                           {/* AQUI ESTÁ O AJUSTE EXATO IGUAL ÀS SALAS */}
                            <div className="w-full sm:w-40 md:w-48 shrink-0 relative aspect-[2/3]">
                               {entry.poster_path && <img src={`${IMG_URL}${entry.poster_path}`} className="w-full h-full object-cover border-b sm:border-b-0 sm:border-r border-slate-800" />}
                               <div className="absolute top-2 left-2 bg-rose-600 text-white text-xs font-bold px-2 py-1 rounded shadow flex items-center gap-1 z-10">
@@ -1807,7 +1823,7 @@ export default function App() {
                     {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista Pessoal' : 'Salvar na Lista'}
                   </button>
                   
-                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800">
+                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 overflow-hidden">
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3 text-center border-b border-slate-700 pb-2">{currentView === 'rooms' ? 'Sua Avaliação na Sala' : 'Registrar no Diário'}</h3>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1 text-center">Sua Nota</label>
@@ -1817,17 +1833,22 @@ export default function App() {
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Data que assistiu</label>
-                      <input type="date" value={dateWatched} onChange={(e) => setDateWatched(e.target.value)} className="w-full max-w-full min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600" />
+                      <input
+                        type="date"
+                        value={dateWatched}
+                        onChange={(e) => setDateWatched(e.target.value)}
+                        className="block w-full min-w-0 max-w-full box-border appearance-none bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm leading-5 text-left focus:outline-none focus:border-rose-600"
+                      />
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Onde assistiu?</label>
-                      <select value={platform} onChange={(e) => setPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600">
+                      <select value={platform} onChange={(e) => setPlatform(e.target.value)} className="w-full box-border bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600">
                         <option value="">Selecione...</option><option value="Cinema">Cinema</option><option value="Netflix">Netflix</option><option value="Prime Video">Prime Video</option><option value="Max">Max</option><option value="Disney+">Disney+</option><option value="Mídia Física">Mídia Física / Outro</option>
                       </select>
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Sua resenha (Opcional)</label>
-                      <textarea value={review} onChange={(e) => setReview(e.target.value)} placeholder="O que achou do filme?" className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-white text-sm focus:outline-none focus:border-rose-600 resize-none h-20" />
+                      <textarea value={review} onChange={(e) => setReview(e.target.value)} placeholder="O que achou do filme?" className="w-full box-border bg-slate-950 border border-slate-700 rounded-lg p-3 text-white text-sm focus:outline-none focus:border-rose-600 resize-none h-20" />
                     </div>
                     <button onClick={saveToDiary} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-lg text-sm transition">Salvar Avaliação</button>
                   </div>
