@@ -37,6 +37,68 @@ const cleanSearchTitle = (text) =>
     .replace(/\s+/g, ' ')
     .trim();
 
+const normalizeTitleKey = (text) => cleanSearchTitle(norm(text));
+
+const extractTmdbMovieId = (text) => {
+  const trimmed = String(text || '').trim();
+  const urlMatch = trimmed.match(/themoviedb\.org\/movie\/(\d+)/i);
+  if (urlMatch) return urlMatch[1];
+  const prefixMatch = trimmed.match(/^tmdb[:\s#]+(\d+)$/i);
+  if (prefixMatch) return prefixMatch[1];
+  return null;
+};
+
+const rankSearchResults = (results, rawQuery) => {
+  const qKey = normalizeTitleKey(rawQuery);
+  if (!qKey) return results;
+  const score = (m) => {
+    const tKey = normalizeTitleKey(m.title || m.name || '');
+    const origKey = normalizeTitleKey(m.original_title || m.original_name || '');
+    if (tKey === qKey || origKey === qKey) return 100;
+    if (tKey.startsWith(qKey) || origKey.startsWith(qKey)) return 80;
+    if (tKey.includes(qKey) || origKey.includes(qKey)) return 60;
+    return 0;
+  };
+  return results
+    .map((item, idx) => ({ item, idx, s: score(item) }))
+    .sort((a, b) => (b.s - a.s) || (a.idx - b.idx))
+    .map(x => x.item);
+};
+
+const searchMoviesSmart = async (rawQuery, { includePeople = true } = {}) => {
+  const directId = extractTmdbMovieId(rawQuery);
+  if (directId) {
+    try {
+      const res = await fetch(`${BASE_URL}/movie/${directId}?api_key=${TMDB_API_KEY}&language=pt-BR`);
+      if (res.ok) {
+        const movie = await res.json();
+        return movie?.id ? [movie] : [];
+      }
+    } catch (e) {}
+  }
+
+  const cleaned = cleanSearchTitle(rawQuery) || rawQuery.trim();
+  const requests = [1, 2, 3].map(p =>
+    fetch(`${BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&language=pt-BR&region=BR&include_adult=false&query=${encodeURIComponent(cleaned)}&page=${p}`)
+      .then(r => r.json())
+      .then(d => d.results || [])
+      .catch(() => [])
+  );
+
+  if (includePeople) {
+    requests.push(
+      fetch(`${BASE_URL}/search/person?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(cleaned)}&page=1`)
+        .then(r => r.json())
+        .then(d => (d.results || []).flatMap(p => (p.known_for || []).filter(kf => kf.media_type === 'movie')))
+        .catch(() => [])
+    );
+  }
+
+  const batches = await Promise.all(requests);
+  const unique = Array.from(new Map(batches.flat().filter(m => m && m.id && m.poster_path).map(m => [m.id, m])).values());
+  return rankSearchResults(unique, rawQuery);
+};
+
 const COUNTRY_ALIASES = {
   brasil: 'brasil', brasileiro: 'brasil', coreano: 'coreia', coreia: 'coreia', korea: 'coreia', dorama: 'coreia', doramas: 'coreia',
   espanhol: 'espanha', espanha: 'espanha', frances: 'franca', franca: 'franca', japao: 'japao', japones: 'japao',
@@ -369,7 +431,6 @@ export default function App() {
 
   const [avatarUrl, setAvatarUrl] = useState('');
   
-  // Estados para edição do nome de usuário
   const [isEditingName, setIsEditingName] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [isUpdatingName, setIsUpdatingName] = useState(false);
@@ -402,7 +463,7 @@ export default function App() {
   const [rooms, setRooms] = useState([]);
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [roomMovies, setRoomMovies] = useState([]);
-  const [roomMembersData, setRoomMembersData] = useState([]); // Membros reais da sala aberta
+  const [roomMembersData, setRoomMembersData] = useState([]);
   const [newRoomName, setNewRoomName] = useState('');
   const [joinRoomCode, setJoinRoomCode] = useState('');
   const [roomMovieSearch, setRoomMovieSearch] = useState(''); 
@@ -425,13 +486,11 @@ export default function App() {
   const [roomGenreFilter, setRoomGenreFilter] = useState('');
   const [roomRatingFilter, setRoomRatingFilter] = useState(0);
 
-  // Ref para acompanhar a sala atual ativa sem recriar o hook Realtime
   const currentRoomId = useRef(null);
   useEffect(() => {
     currentRoomId.current = selectedRoom?.id;
   }, [selectedRoom]);
 
-  // Corrige o fundo branco no celular (overscroll)
   useEffect(() => {
     document.body.classList.add('bg-slate-950');
     return () => document.body.classList.remove('bg-slate-950');
@@ -444,9 +503,6 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // ----------------------------------------------------
-  // SUPABASE REALTIME (TEMPO REAL)
-  // ----------------------------------------------------
   useEffect(() => {
     if (!session || !supabase) return;
 
@@ -473,7 +529,6 @@ export default function App() {
       supabase.removeChannel(channel);
     };
   }, [session]);
-  // ----------------------------------------------------
 
   const fetchDiary = async (userId) => {
     let { data: dData, error } = await supabase.from('diary').select('*').eq('user_id', userId).order('created_at', { ascending: false });
@@ -549,20 +604,11 @@ export default function App() {
           
           const res = await fetch(url);
           const data = await res.json();
-          finalMovies = data.results || [];
+          finalMovies = (data.results || []).filter(m => m.poster_path);
         } else {
-          const normalizedQuery = cleanSearchTitle(searchQuery) || searchQuery.trim();
-          const res = await fetch(`${BASE_URL}/search/multi?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(normalizedQuery)}`);
-          const data = await res.json();
-          (data.results || []).forEach(item => {
-            if (item.media_type === 'movie') finalMovies.push(item);
-            else if (item.media_type === 'person' && item.known_for) {
-              finalMovies.push(...item.known_for.filter(kf => kf.media_type === 'movie'));
-            }
-          });
-          finalMovies = Array.from(new Map(finalMovies.map(m => [m.id, m])).values());
+          finalMovies = await searchMoviesSmart(searchQuery, { includePeople: true });
         }
-        setMovies(finalMovies.filter(m => m.poster_path)); 
+        setMovies(finalMovies); 
         setIsLoadingMovies(false);
       } else if (searchQuery.trim().length === 0 && currentView === 'search') {
         setCurrentView('home');
@@ -622,16 +668,16 @@ export default function App() {
     const delayDebounceFn = setTimeout(async () => {
       if (roomMovieSearch.trim().length >= 2) {
         try {
-          const normalizedQuery = cleanSearchTitle(roomMovieSearch) || roomMovieSearch.trim();
-          let searchUrl = `${BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(normalizedQuery)}`;
+          let rankedMovies = [];
           if (roomMovieSearch.toLowerCase().includes('dorama')) {
-              searchUrl = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&with_origin_country=KR`;
+            const res = await fetch(`${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&with_origin_country=KR`);
+            const data = await res.json();
+            rankedMovies = data.results || [];
+          } else {
+            rankedMovies = await searchMoviesSmart(roomMovieSearch, { includePeople: false });
           }
 
-          const res = await fetch(searchUrl);
-          const data = await res.json();
-          const topResults = (data.results || []).slice(0, 8);
-          
+          const topResults = rankedMovies.slice(0, 8);
           const detailedResults = await Promise.all(
             topResults.map(async (m) => {
               const dRes = await fetch(`${BASE_URL}/movie/${m.id}?api_key=${TMDB_API_KEY}&language=pt-BR&append_to_response=credits`);
@@ -909,7 +955,6 @@ export default function App() {
     }
   };
 
-
   const fetchRooms = async () => {
     const { data: mData, error } = await supabase
       .from('membros_sala')
@@ -968,7 +1013,7 @@ export default function App() {
     if (!joinRoomCode.trim()) return showToast('Digite o código', 'error');
     const userName = session.user.user_metadata?.full_name || session.user.email.split('@')[0];
     
-    const { data, error } = await supabase.from('rooms').select('*').eq('room_code', joinRoomCode.toUpperCase()).maybeSingle();
+    const { data } = await supabase.from('rooms').select('*').eq('room_code', joinRoomCode.toUpperCase()).maybeSingle();
     
     if (data) { 
       const { error: linkError } = await supabase.from('membros_sala').insert([{ sala_id: data.id, user_id: session.user.id, user_name: userName }]);
@@ -1855,7 +1900,6 @@ export default function App() {
                 </div>
                 <div className="order-1 md:order-2 w-full md:w-2/3 lg:w-3/4 p-5 md:p-6 md:overflow-y-auto flex flex-col gap-6">
                   <div>
-                    {/* Cabeçalho compacto no Mobile com Pôster proporcional alinhado ao botão */}
                     <div className="flex gap-4 items-stretch md:hidden mb-5">
                       {selectedMovie.poster_path && (
                         <div className="w-28 shrink-0 rounded-lg overflow-hidden shadow-lg border border-slate-800 bg-slate-950">
@@ -1891,7 +1935,6 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Cabeçalho original do Computador */}
                     <div className="hidden md:block">
                       <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
                       <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
