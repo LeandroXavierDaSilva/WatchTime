@@ -1,9 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Search, User, Star, Bookmark, LogOut, X, 
-  Calendar, Clapperboard, Shield, Play, Users, Sparkles, Tv, Key, Edit3, Trash2, ArrowLeft, Filter, Plus, Globe, Tag, ChevronLeft, ChevronRight, Check
+  Calendar, Clapperboard, Shield, Play, Users, Sparkles, Tv, Key, Edit3, Trash2, ArrowLeft, Filter, Plus, Globe, Tag, ChevronLeft, ChevronRight, Check,
+  Send, Bot, Heart, Shuffle, BarChart3, ThumbsUp, Brain, MessageSquare
 } from 'lucide-react';
 import { createClient } from '@supabase/supabase-js';
+import { 
+  classifyIntent, extractEntities, rankByTfIdfCosine, INTENT_LABELS, 
+  trainNewSample, resetCustomTraining, getModelStats, setCloudTrainingSamples,
+  answerFromLocalKnowledge, recordImplicitUsage, normalizeText
+} from './services/localAiModel';
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -27,9 +33,102 @@ const countryName = (code) => {
   try { return new Intl.DisplayNames(['pt-BR'], { type: 'region' }).of(code) || code; } catch (e) { return code; }
 };
 
+const mapGenreName = (name) => {
+  const clean = String(name || '').trim();
+  if (!clean) return '';
+  return /^thriller$/i.test(clean) ? 'Suspense' : clean;
+};
+
+const formatGenreList = (raw) => {
+  if (!raw || raw === 'N/A') return raw || '';
+  return String(raw)
+    .split(',')
+    .map(g => mapGenreName(g))
+    .filter(Boolean)
+    .join(', ');
+};
+
+const formatRuntime = (minutes) => {
+  const mins = Number(minutes);
+  if (!mins || mins <= 0) return '';
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours === 0) return `${remMins}min`;
+  if (remMins === 0) return `${hours}h`;
+  return `${hours}h ${remMins}min`;
+};
+
 const AI_TEMPLATES = ['Porque você assistiu a', 'Como você assistiu a', 'Porque você gostou de'];
 
 const norm = (v) => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+const cleanSearchTitle = (text) =>
+  String(text || '')
+    .replace(/[,:;!?()[\]{}"'“”‘’–—-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const normalizeTitleKey = (text) => cleanSearchTitle(norm(text));
+
+const extractTmdbMovieId = (text) => {
+  const trimmed = String(text || '').trim();
+  const urlMatch = trimmed.match(/themoviedb\.org\/movie\/(\d+)/i);
+  if (urlMatch) return urlMatch[1];
+  const prefixMatch = trimmed.match(/^tmdb[:\s#]+(\d+)$/i);
+  if (prefixMatch) return prefixMatch[1];
+  return null;
+};
+
+const rankSearchResults = (results, rawQuery) => {
+  const qKey = normalizeTitleKey(rawQuery);
+  if (!qKey) return results;
+  const score = (m) => {
+    const tKey = normalizeTitleKey(m.title || m.name || '');
+    const origKey = normalizeTitleKey(m.original_title || m.original_name || '');
+    if (tKey === qKey || origKey === qKey) return 100;
+    if (tKey.startsWith(qKey) || origKey.startsWith(qKey)) return 80;
+    if (tKey.includes(qKey) || origKey.includes(qKey)) return 60;
+    return 0;
+  };
+  return results
+    .map((item, idx) => ({ item, idx, s: score(item) }))
+    .sort((a, b) => (b.s - a.s) || (a.idx - b.idx))
+    .map(x => x.item);
+};
+
+const searchMoviesSmart = async (rawQuery, { includePeople = true } = {}) => {
+  const directId = extractTmdbMovieId(rawQuery);
+  if (directId) {
+    try {
+      const res = await fetch(`${BASE_URL}/movie/${directId}?api_key=${TMDB_API_KEY}&language=pt-BR`);
+      if (res.ok) {
+        const movie = await res.json();
+        return movie?.id ? [movie] : [];
+      }
+    } catch (e) {}
+  }
+
+  const cleaned = cleanSearchTitle(rawQuery) || rawQuery.trim();
+  const requests = [1, 2, 3].map(p =>
+    fetch(`${BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&language=pt-BR&region=BR&include_adult=false&query=${encodeURIComponent(cleaned)}&page=${p}`)
+      .then(r => r.json())
+      .then(d => d.results || [])
+      .catch(() => [])
+  );
+
+  if (includePeople) {
+    requests.push(
+      fetch(`${BASE_URL}/search/person?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(cleaned)}&page=1`)
+        .then(r => r.json())
+        .then(d => (d.results || []).flatMap(p => (p.known_for || []).filter(kf => kf.media_type === 'movie')))
+        .catch(() => [])
+    );
+  }
+
+  const batches = await Promise.all(requests);
+  const unique = Array.from(new Map(batches.flat().filter(m => m && m.id && m.poster_path).map(m => [m.id, m])).values());
+  return rankSearchResults(unique, rawQuery);
+};
 
 const COUNTRY_ALIASES = {
   brasil: 'brasil', brasileiro: 'brasil', coreano: 'coreia', coreia: 'coreia', korea: 'coreia', dorama: 'coreia', doramas: 'coreia',
@@ -75,7 +174,7 @@ const matchesProfileSearch = (entry, meta, query) => {
   const m = meta || {};
   const pick = (a, b) => (a && a !== 'N/A') ? a : (b || '');
   const hay = norm([
-    entry.title, pick(entry.director, m.director), pick(entry.actors, m.actors), pick(entry.genre, m.genre),
+    entry.title, pick(entry.director, m.director), pick(entry.actors, m.actors), formatGenreList(pick(entry.genre, m.genre)),
     pick(entry.country, m.country), pick(entry.year, m.year), entry.platform, entry.review, entry.extra, m.providers
   ].filter(Boolean).join(' | '));
   const isoDates = (entry.dates || [entry.date_watched]).filter(Boolean).map(x => String(x).slice(0, 10));
@@ -92,11 +191,20 @@ const matchesProfileSearch = (entry, meta, query) => {
   });
 };
 
-const byNewest = (list) => {
-  const time = (x) => Date.parse(x?.created_at) || 0;
+const watchedTime = (x) => {
+  const raw = String(x?.date_watched || '').trim();
+  if (!raw) return 0;
+  const m = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const parsed = Date.parse(raw);
+  return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+const byNewestWatched = (list) => {
+  const created = (x) => Date.parse(x?.created_at) || 0;
   const num = (x) => (typeof x?.id === 'number' || /^\d+$/.test(String(x?.id ?? ''))) ? Number(x.id) : 0;
   return list.map((item, i) => ({ item, i }))
-    .sort((a, b) => (time(b.item) - time(a.item)) || (num(b.item) - num(a.item)) || (a.i - b.i))
+    .sort((a, b) => (watchedTime(b.item) - watchedTime(a.item)) || (created(b.item) - created(a.item)) || (num(b.item) - num(a.item)) || (a.i - b.i))
     .map(x => x.item);
 };
 
@@ -193,8 +301,311 @@ const MovieCarousel = ({ movies, onClick }) => {
   );
 };
 
+const GenreFilterBar = ({
+  items,
+  selectedValue,
+  onSelect,
+  inactiveBg = 'bg-slate-900',
+  fadeFrom = 'from-slate-950',
+  className = ''
+}) => {
+  const scrollRef = useRef(null);
+  const dragState = useRef({ isDown: false, startX: 0, scrollLeft: 0, hasDragged: false });
+  const [edge, setEdge] = useState({ atStart: true, atEnd: false });
+
+  const updateEdges = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atStart = el.scrollLeft <= 4;
+    const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 4;
+    setEdge(prev => (prev.atStart === atStart && prev.atEnd === atEnd) ? prev : { atStart, atEnd });
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    updateEdges();
+    const raf = requestAnimationFrame(updateEdges);
+    window.addEventListener('resize', updateEdges);
+    let ro;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateEdges);
+      ro.observe(el);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updateEdges);
+      ro?.disconnect();
+    };
+  }, [items]);
+
+  const scrollByStep = (dir) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const step = Math.max(el.clientWidth * 0.7, 220);
+    el.scrollBy({ left: dir * step, behavior: 'smooth' });
+  };
+
+  const handleMouseDown = (e) => {
+    if (e.button !== 0) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    dragState.current = {
+      isDown: true,
+      startX: e.pageX,
+      scrollLeft: el.scrollLeft,
+      hasDragged: false
+    };
+    el.style.scrollBehavior = 'auto';
+  };
+
+  const handleMouseMove = (e) => {
+    const state = dragState.current;
+    if (!state.isDown) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const dx = e.pageX - state.startX;
+    if (Math.abs(dx) > 5) {
+      state.hasDragged = true;
+    }
+    if (state.hasDragged) {
+      e.preventDefault();
+      el.scrollLeft = state.scrollLeft - dx;
+    }
+  };
+
+  const stopDragging = () => {
+    const el = scrollRef.current;
+    if (el) el.style.scrollBehavior = '';
+    dragState.current.isDown = false;
+  };
+
+  const handleClickCapture = (e) => {
+    if (dragState.current.hasDragged) {
+      e.stopPropagation();
+      e.preventDefault();
+      dragState.current.hasDragged = false;
+    }
+  };
+
+  const fadeVia = fadeFrom === 'from-slate-900' ? 'via-slate-900/85' : 'via-slate-950/85';
+
+  return (
+    <div className={`relative ${className}`}>
+      {!edge.atStart && (
+        <div className={`absolute left-0 top-0 bottom-0 z-20 flex items-center bg-gradient-to-r ${fadeFrom} ${fadeVia} to-transparent pr-5 pl-0.5 pointer-events-none`}>
+          <button
+            type="button"
+            aria-label="Gêneros anteriores"
+            onClick={() => scrollByStep(-1)}
+            className="pointer-events-auto w-8 h-8 rounded-full bg-slate-900/95 hover:bg-rose-600 border border-slate-700 hover:border-rose-500 text-white flex items-center justify-center shadow-lg transition-colors"
+          >
+            <ChevronLeft size={18} />
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        onScroll={updateEdges}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={stopDragging}
+        onMouseLeave={stopDragging}
+        onClickCapture={handleClickCapture}
+        className={`flex flex-nowrap items-center gap-2 overflow-x-auto scroll-smooth touch-pan-x select-none cursor-grab active:cursor-grabbing py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${!edge.atStart ? 'pl-9' : ''} ${!edge.atEnd ? 'pr-9' : ''}`}
+      >
+        {items.map((item) => {
+          const isSelected = selectedValue === item.matchValue;
+          return (
+            <button
+              key={String(item.id)}
+              type="button"
+              onClick={() => onSelect(item)}
+              className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${
+                isSelected
+                  ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/20'
+                  : `${inactiveBg} text-slate-300 hover:bg-slate-800 border border-slate-800`
+              }`}
+            >
+              {item.name}
+            </button>
+          );
+        })}
+      </div>
+
+      {!edge.atEnd && (
+        <div className={`absolute right-0 top-0 bottom-0 z-20 flex items-center bg-gradient-to-l ${fadeFrom} ${fadeVia} to-transparent pl-5 pr-0.5 pointer-events-none`}>
+          <button
+            type="button"
+            aria-label="Mais gêneros"
+            onClick={() => scrollByStep(1)}
+            className="pointer-events-auto w-8 h-8 rounded-full bg-slate-900/95 hover:bg-rose-600 border border-slate-700 hover:border-rose-500 text-white flex items-center justify-center shadow-lg transition-colors"
+          >
+            <ChevronRight size={18} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const ChatSuggestionsBar = ({ suggestions, onSelect }) => {
+  const scrollRef = useRef(null);
+  const dragState = useRef({ isDown: false, startX: 0, scrollLeft: 0, hasDragged: false });
+  const [isDragging, setIsDragging] = useState(false);
+  const [edge, setEdge] = useState({ atStart: true, atEnd: false });
+
+  const updateEdges = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atStart = el.scrollLeft <= 4;
+    const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 4;
+    setEdge(prev => (prev.atStart === atStart && prev.atEnd === atEnd) ? prev : { atStart, atEnd });
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    updateEdges();
+    const raf = requestAnimationFrame(updateEdges);
+    window.addEventListener('resize', updateEdges);
+    let ro;
+    if (el && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(updateEdges);
+      ro.observe(el);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', updateEdges);
+      ro?.disconnect();
+    };
+  }, [suggestions]);
+
+  useEffect(() => {
+    const handleWindowMouseMove = (e) => {
+      const state = dragState.current;
+      if (!state.isDown) return;
+      const el = scrollRef.current;
+      if (!el) return;
+      const dx = e.pageX - state.startX;
+      if (Math.abs(dx) > 4) {
+        state.hasDragged = true;
+      }
+      if (state.hasDragged) {
+        e.preventDefault();
+        el.scrollLeft = state.scrollLeft - dx;
+      }
+    };
+
+    const handleWindowMouseUp = () => {
+      if (!dragState.current.isDown) return;
+      dragState.current.isDown = false;
+      setIsDragging(false);
+      if (scrollRef.current) {
+        scrollRef.current.style.scrollBehavior = '';
+      }
+    };
+
+    window.addEventListener('mousemove', handleWindowMouseMove);
+    window.addEventListener('mouseup', handleWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', handleWindowMouseMove);
+      window.removeEventListener('mouseup', handleWindowMouseUp);
+    };
+  }, []);
+
+  const handleMouseDown = (e) => {
+    if (e.button !== 0) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    dragState.current = {
+      isDown: true,
+      startX: e.pageX,
+      scrollLeft: el.scrollLeft,
+      hasDragged: false
+    };
+    setIsDragging(true);
+    el.style.scrollBehavior = 'auto';
+  };
+
+  const handleClickCapture = (e) => {
+    if (dragState.current.hasDragged) {
+      e.stopPropagation();
+      e.preventDefault();
+      dragState.current.hasDragged = false;
+    }
+  };
+
+  const handleWheel = (e) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      el.scrollLeft += e.deltaY;
+    }
+  };
+
+  const scrollByStep = (dir) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollBy({ left: dir * 200, behavior: 'smooth' });
+  };
+
+  return (
+    <div className="relative bg-slate-950/90 border-t border-slate-800 shrink-0">
+      {!edge.atStart && (
+        <div className="absolute left-0 top-0 bottom-0 z-20 flex items-center bg-gradient-to-r from-slate-950 via-slate-950/90 to-transparent pr-4 pl-1.5 pointer-events-none">
+          <button
+            type="button"
+            aria-label="Sugestões anteriores"
+            onClick={() => scrollByStep(-1)}
+            className="pointer-events-auto w-6 h-6 rounded-full bg-slate-900 hover:bg-rose-600 border border-slate-700 hover:border-rose-500 text-slate-200 hover:text-white flex items-center justify-center shadow transition-colors"
+          >
+            <ChevronLeft size={14} />
+          </button>
+        </div>
+      )}
+
+      <div
+        ref={scrollRef}
+        onScroll={updateEdges}
+        onMouseDown={handleMouseDown}
+        onClickCapture={handleClickCapture}
+        onWheel={handleWheel}
+        className={`px-3 py-2 flex gap-1.5 overflow-x-auto scroll-smooth touch-pan-x select-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
+          isDragging ? 'cursor-grabbing' : 'cursor-grab'
+        } ${!edge.atStart ? 'pl-8' : ''} ${!edge.atEnd ? 'pr-8' : ''}`}
+      >
+        {suggestions.map((sug) => (
+          <button
+            key={sug}
+            type="button"
+            draggable={false}
+            onClick={() => onSelect(sug)}
+            className="shrink-0 whitespace-nowrap text-[11px] bg-slate-900 hover:bg-rose-600/20 text-slate-300 hover:text-rose-300 border border-slate-700 hover:border-rose-600/50 px-2.5 py-1 rounded-full transition-colors"
+          >
+            {sug}
+          </button>
+        ))}
+      </div>
+
+      {!edge.atEnd && (
+        <div className="absolute right-0 top-0 bottom-0 z-20 flex items-center bg-gradient-to-l from-slate-950 via-slate-950/90 to-transparent pl-4 pr-1.5 pointer-events-none">
+          <button
+            type="button"
+            aria-label="Mais sugestões"
+            onClick={() => scrollByStep(1)}
+            className="pointer-events-auto w-6 h-6 rounded-full bg-slate-900 hover:bg-rose-600 border border-slate-700 hover:border-rose-500 text-slate-200 hover:text-white flex items-center justify-center shadow transition-colors"
+          >
+            <ChevronRight size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
 const MetaChips = ({ genre, country }) => {
-  const genres = (genre && genre !== 'N/A') ? genre.split(',').map(g => g.trim()).filter(Boolean) : [];
+  const displayGenre = formatGenreList(genre);
+  const genres = (displayGenre && displayGenre !== 'N/A') ? displayGenre.split(',').map(g => g.trim()).filter(Boolean) : [];
   const hasCountry = country && country !== 'N/A';
   if (genres.length === 0 && !hasCountry) return null;
   return (
@@ -215,12 +626,31 @@ const GENRES = [
   { id: 16, name: 'Animação' },
   { id: 12, name: 'Aventura' },
   { id: 35, name: 'Comédia' },
+  { id: 80, name: 'Crime' },
   { id: 99, name: 'Documentário' },
   { id: 18, name: 'Drama' },
+  { id: 10751, name: 'Família' },
+  { id: 14, name: 'Fantasia' },
+  { id: 37, name: 'Faroeste' },
   { id: 878, name: 'Ficção Científica' },
+  { id: 10752, name: 'Guerra' },
+  { id: 36, name: 'História' },
+  { id: 9648, name: 'Mistério' },
+  { id: 10402, name: 'Música' },
   { id: 10749, name: 'Romance' },
   { id: 53, name: 'Suspense' },
   { id: 27, name: 'Terror' }
+];
+
+const CHAT_SUGGESTIONS = [
+  'Filme mais bem avaliado por mim',
+  'Qual meu gênero favorito?',
+  'Filme mais recente que avaliei',
+  'Como criar uma sala?',
+  'Como trocar de perfil?',
+  'Ano de lançamento do filme Interestelar',
+  'Suspense com melhor nota no TMDB',
+  'Lançamentos mais recentes'
 ];
 
 const ConfirmModal = ({ dialog, onClose }) => {
@@ -247,7 +677,7 @@ const Toast = ({ message, type }) => {
   if (!message) return null;
   const bgColor = type === 'error' ? 'bg-red-600' : 'bg-emerald-600';
   return (
-    <div className={`fixed bottom-4 right-4 ${bgColor} text-white px-6 py-3 rounded-lg shadow-xl font-medium z-[100] animate-bounce`}>
+    <div className={`fixed bottom-4 left-4 right-4 sm:left-auto sm:right-4 ${bgColor} text-white px-5 py-3 rounded-lg shadow-xl font-medium z-[130] text-center sm:text-left animate-bounce`}>
       {message}
     </div>
   );
@@ -347,6 +777,24 @@ const AuthScreen = ({ showToast }) => {
   );
 };
 
+const FormattedText = ({ text }) => {
+  const parts = String(text || '').split(/(\*\*[^*]+\*\*)/g);
+  return (
+    <>
+      {parts.map((part, idx) => {
+        if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+          return (
+            <strong key={idx} className="font-bold text-white">
+              {part.slice(2, -2)}
+            </strong>
+          );
+        }
+        return <React.Fragment key={idx}>{part}</React.Fragment>;
+      })}
+    </>
+  );
+};
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [currentView, setCurrentView] = useState('home');
@@ -363,7 +811,6 @@ export default function App() {
 
   const [avatarUrl, setAvatarUrl] = useState('');
   
-  // Estados para edição do nome de usuário
   const [isEditingName, setIsEditingName] = useState(false);
   const [newUserName, setNewUserName] = useState('');
   const [isUpdatingName, setIsUpdatingName] = useState(false);
@@ -378,11 +825,30 @@ export default function App() {
   const [aiLoadingMore, setAiLoadingMore] = useState(false);
   const [diaryLoaded, setDiaryLoaded] = useState(false);
 
+  const [isChatOpen, setIsChatOpen] = useState(false);
+  const [chatTab, setChatTab] = useState('chat');
+  const [chatInput, setChatInput] = useState('');
+  const [chatThinking, setChatThinking] = useState(false);
+  const [lastChatContext, setLastChatContext] = useState({ prompt: '', intent: 'sinopse' });
+  const [modelStats, setModelStats] = useState(() => getModelStats());
+  const [trainPhrase, setTrainPhrase] = useState('');
+  const [trainIntent, setTrainIntent] = useState('recomendar_nota');
+  const [chatMessages, setChatMessages] = useState([
+    {
+      id: 'welcome',
+      role: 'bot',
+      intentBadge: 'Modelo Local Ativo (Naive Bayes + TF-IDF)',
+      text: 'Olá! Eu sou o WatchBot, o assistente local do WatchTime. Pergunte sobre o seu perfil (filme mais bem avaliado, gênero favorito, último avaliado), suas salas, como usar o site (criar sala, trocar perfil), detalhes de filmes no TMDB ou peça recomendações!',
+      movies: []
+    }
+  ]);
+  const chatEndRef = useRef(null);
+
   const [profileQuery, setProfileQuery] = useState('');
   const [profileMeta, setProfileMeta] = useState({}); 
   const [profileMetaLoading, setProfileMetaLoading] = useState(false);
   const metaRequested = useRef(new Set());
-  const catalogCursor = useRef({ year: new Date().getFullYear(), page: 0, totalPages: 1 });
+  const catalogCursor = useRef({ phase: 'recent', page: 0, totalPages: 1 });
   const catalogReqId = useRef(0);
   const [page, setPage] = useState(1);
   const [genreFilter, setGenreFilter] = useState('');
@@ -396,7 +862,13 @@ export default function App() {
   const [rooms, setRooms] = useState([]);
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [roomMovies, setRoomMovies] = useState([]);
-  const [roomMembersData, setRoomMembersData] = useState([]); // Membros reais da sala aberta
+  const [roomMembersData, setRoomMembersData] = useState([]);
+  const [roomMemberWatchlists, setRoomMemberWatchlists] = useState([]);
+  const [roomSessionVotes, setRoomSessionVotes] = useState([]);
+  const [sessionNominateSearch, setSessionNominateSearch] = useState('');
+  const [sessionNominateSuggestions, setSessionNominateSuggestions] = useState([]);
+  const [drawnMatchMovie, setDrawnMatchMovie] = useState(null);
+
   const [newRoomName, setNewRoomName] = useState('');
   const [joinRoomCode, setJoinRoomCode] = useState('');
   const [roomMovieSearch, setRoomMovieSearch] = useState(''); 
@@ -419,13 +891,11 @@ export default function App() {
   const [roomGenreFilter, setRoomGenreFilter] = useState('');
   const [roomRatingFilter, setRoomRatingFilter] = useState(0);
 
-  // Ref para acompanhar a sala atual ativa sem recriar o hook Realtime
-  const currentRoomId = useRef(null);
+  const currentRoomRef = useRef(null);
   useEffect(() => {
-    currentRoomId.current = selectedRoom?.id;
+    currentRoomRef.current = selectedRoom;
   }, [selectedRoom]);
 
-  // Corrige o fundo branco no celular (overscroll)
   useEffect(() => {
     document.body.classList.add('bg-slate-950');
     return () => document.body.classList.remove('bg-slate-950');
@@ -438,25 +908,66 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // ----------------------------------------------------
-  // SUPABASE REALTIME (TEMPO REAL)
-  // ----------------------------------------------------
+  const syncCloudTraining = async () => {
+    if (!supabase) return;
+    const { data, error } = await supabase
+      .from('ai_training_samples')
+      .select('id, phrase, intent')
+      .order('created_at', { ascending: true });
+
+    if (error) {
+      console.error('Erro ao carregar treinamentos da IA:', error.message);
+      showToast(`Erro ao carregar treinamentos da IA: ${error.message}`, 'error');
+      return;
+    }
+    if (data) {
+      setCloudTrainingSamples(data);
+      setModelStats(getModelStats());
+    }
+  };
+
+  useEffect(() => {
+    if (!session || !supabase) return;
+    syncCloudTraining();
+
+    const trainingChannel = supabase
+      .channel('realtime-ai-training')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'ai_training_samples' },
+        () => {
+          syncCloudTraining();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(trainingChannel);
+    };
+  }, [session]);
+
   useEffect(() => {
     if (!session || !supabase) return;
 
     const channel = supabase.channel('realtime-watchtime')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, (payload) => {
         fetchRooms(); 
-        if (currentRoomId.current && payload.new && payload.new.id === currentRoomId.current) {
+        if (currentRoomRef.current?.id && payload.new && payload.new.id === currentRoomRef.current.id) {
           setSelectedRoom(prev => ({ ...prev, name: payload.new.name }));
         }
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'room_movies' }, () => {
-        if (currentRoomId.current) fetchRoomMovies(currentRoomId.current);
+        if (currentRoomRef.current?.id) fetchRoomMovies(currentRoomRef.current.id);
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'membros_sala' }, () => {
         fetchRooms();
-        if (currentRoomId.current) fetchRoomMembers(currentRoomId.current);
+        if (currentRoomRef.current?.id) fetchRoomMembers(currentRoomRef.current.id, currentRoomRef.current.user_id);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'watchlist' }, () => {
+        if (currentRoomRef.current?.id) fetchRoomMembers(currentRoomRef.current.id, currentRoomRef.current.user_id);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'room_session_votes' }, () => {
+        if (currentRoomRef.current?.id) fetchRoomSessionVotes(currentRoomRef.current.id);
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'diary' }, () => {
         fetchDiary(session.user.id);
@@ -467,17 +978,16 @@ export default function App() {
       supabase.removeChannel(channel);
     };
   }, [session]);
-  // ----------------------------------------------------
 
   const fetchDiary = async (userId) => {
-    let { data: dData, error } = await supabase.from('diary').select('*').eq('user_id', userId).order('created_at', { ascending: false });
+    let { data: dData, error } = await supabase.from('diary').select('*').eq('user_id', userId).order('date_watched', { ascending: false });
     if (error) {
       const retry = await supabase.from('diary').select('*').eq('user_id', userId);
       dData = retry.data;
       error = retry.error;
     }
     if (error) { showToast(`Erro ao carregar o diário: ${error.message}`, 'error'); return; }
-    setDiary(byNewest(dData || []));
+    setDiary(byNewestWatched(dData || []));
     setDiaryLoaded(true);
   };
 
@@ -509,24 +1019,33 @@ export default function App() {
             'ficção': 878, 'ficcao': 878, 'drama': 18, 'animação': 16, 'animacao': 16, 
             'suspense': 53, 'thriller': 53, 'aventura': 12, 'crime': 80, 'mistério': 9648, 'misterio': 9648, 'fantasia': 14 
         };
-        const cMap = { 'brasil': 'BR', 'brasileiro': 'BR', 'coreano': 'KR', 'coreia': 'KR', 'korea': 'KR', 'espanhol': 'ES', 'espanha': 'ES', 'frances': 'FR', 'frança': 'FR', 'japao': 'JP', 'japones': 'JP', 'americano': 'US', 'eua': 'US' };
+        const cMap = { 'brasil': 'BR', 'brasileiro': 'BR', 'coreano': 'KR', 'coreia': 'KR', 'korea': 'KR', 'dorama': 'KR', 'doramas': 'KR', 'espanhol': 'ES', 'espanha': 'ES', 'frances': 'FR', 'frança': 'FR', 'japao': 'JP', 'japones': 'JP', 'americano': 'US', 'eua': 'US' };
         
-        const isDorama = q.includes('dorama') || q.includes('doramas');
-        const providerId = Object.keys(pMap).find(k => q.includes(k)) ? pMap[Object.keys(pMap).find(k => q.includes(k))] : null;
-        const genreId = Object.keys(gMap).find(k => q.includes(k)) ? gMap[Object.keys(gMap).find(k => q.includes(k))] : null;
-        const countryCode = Object.keys(cMap).find(k => q.includes(k)) ? cMap[Object.keys(cMap).find(k => q.includes(k))] : (isDorama ? 'KR' : null);
+        const hasWord = (text, word) => new RegExp(`(^|[^a-zA-ZÀ-ÿ0-9])${word}([^a-zA-ZÀ-ÿ0-9]|$)`, 'i').test(text);
+        const removeWord = (text, word) => text.replace(new RegExp(`(^|[^a-zA-ZÀ-ÿ0-9])${word}([^a-zA-ZÀ-ÿ0-9]|$)`, 'gi'), ' ');
+
+        const isDorama = hasWord(q, 'dorama') || hasWord(q, 'doramas');
+        const matchedProviderKey = Object.keys(pMap).find(k => hasWord(q, k));
+        const matchedGenreKey = Object.keys(gMap).find(k => hasWord(q, k));
+        const matchedCountryKey = Object.keys(cMap).find(k => hasWord(q, k));
+
+        const providerId = matchedProviderKey ? pMap[matchedProviderKey] : null;
+        const genreId = matchedGenreKey ? gMap[matchedGenreKey] : null;
+        const countryCode = matchedCountryKey ? cMap[matchedCountryKey] : (isDorama ? 'KR' : null);
 
         let finalMovies = [];
-        let cleanQuery = q;
-        if (year) cleanQuery = cleanQuery.replace(year, '');
-        if (isDorama) cleanQuery = cleanQuery.replace('doramas', '').replace('dorama', '');
-        Object.keys(pMap).forEach(k => { if(cleanQuery.includes(k)) cleanQuery = cleanQuery.replace(k, ''); });
-        Object.keys(gMap).forEach(k => { if(cleanQuery.includes(k)) cleanQuery = cleanQuery.replace(k, ''); });
-        Object.keys(cMap).forEach(k => { if(cleanQuery.includes(k)) cleanQuery = cleanQuery.replace(k, ''); });
-        cleanQuery = cleanQuery.trim();
+        let cleanFilterQuery = q;
+        if (year) cleanFilterQuery = cleanFilterQuery.replace(year, ' ');
+        if (isDorama) cleanFilterQuery = removeWord(removeWord(cleanFilterQuery, 'doramas'), 'dorama');
+        if (matchedProviderKey) cleanFilterQuery = removeWord(cleanFilterQuery, matchedProviderKey);
+        if (matchedGenreKey) cleanFilterQuery = removeWord(cleanFilterQuery, matchedGenreKey);
+        if (matchedCountryKey) cleanFilterQuery = removeWord(cleanFilterQuery, matchedCountryKey);
+        cleanFilterQuery = cleanSearchTitle(cleanFilterQuery);
 
-        if (providerId || genreId || countryCode || (year && cleanQuery.length < 3)) {
-          let url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&sort_by=popularity.desc`;
+        const isFilterOnlySearch = (providerId || genreId || countryCode || year) && cleanFilterQuery.length === 0;
+
+        if (isFilterOnlySearch) {
+          let url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&region=BR&sort_by=popularity.desc`;
           if (year) url += `&primary_release_year=${year}`;
           if (providerId) url += `&with_watch_providers=${providerId}&watch_region=BR`;
           if (genreId) url += `&with_genres=${genreId}`;
@@ -534,19 +1053,11 @@ export default function App() {
           
           const res = await fetch(url);
           const data = await res.json();
-          finalMovies = data.results;
+          finalMovies = (data.results || []).filter(m => m.poster_path);
         } else {
-          const res = await fetch(`${BASE_URL}/search/multi?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(searchQuery)}`);
-          const data = await res.json();
-          data.results.forEach(item => {
-            if (item.media_type === 'movie') finalMovies.push(item);
-            else if (item.media_type === 'person' && item.known_for) {
-              finalMovies.push(...item.known_for.filter(kf => kf.media_type === 'movie'));
-            }
-          });
-          finalMovies = Array.from(new Map(finalMovies.map(m => [m.id, m])).values());
+          finalMovies = await searchMoviesSmart(searchQuery, { includePeople: true });
         }
-        setMovies(finalMovies.filter(m => m.poster_path)); 
+        setMovies(finalMovies); 
         setIsLoadingMovies(false);
       } else if (searchQuery.trim().length === 0 && currentView === 'search') {
         setCurrentView('home');
@@ -562,8 +1073,17 @@ export default function App() {
   }, [session, currentView, genreFilter]);
 
   useEffect(() => {
-    if (session && currentView === 'ai' && diaryLoaded) loadAIRecommendations();
+    if (session && currentView === 'ai' && diaryLoaded) {
+      loadAIRecommendations();
+      fetchRooms();
+    }
   }, [session?.user?.id, currentView, diaryLoaded]);
+
+  useEffect(() => {
+    if (isChatOpen && chatTab === 'chat') {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chatMessages, chatThinking, isChatOpen, chatTab]);
 
   const ensureMeta = async (ids) => {
     const todo = [...new Set(ids.map(String))].filter(id => id && id !== 'undefined' && !metaRequested.current.has(id));
@@ -581,7 +1101,7 @@ export default function App() {
             year: d.release_date?.split('-')[0] || '',
             director: d.credits?.crew?.find(c => c.job === 'Director')?.name || '',
             actors: d.credits?.cast?.slice(0, 8).map(a => a.name).join(', ') || '',
-            genre: d.genres?.map(g => g.name).join(', ') || '',
+            genre: d.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ') || '',
             country: countryName(code),
             providers: [...(br?.flatrate || []), ...(br?.rent || []), ...(br?.buy || [])].map(x => x.provider_name).join(', ')
           }];
@@ -606,17 +1126,18 @@ export default function App() {
     const delayDebounceFn = setTimeout(async () => {
       if (roomMovieSearch.trim().length >= 2) {
         try {
-          let searchUrl = `${BASE_URL}/search/movie?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(roomMovieSearch)}`;
+          let rankedMovies = [];
           if (roomMovieSearch.toLowerCase().includes('dorama')) {
-              searchUrl = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&with_origin_country=KR`;
+            const res = await fetch(`${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&with_origin_country=KR`);
+            const data = await res.json();
+            rankedMovies = data.results || [];
+          } else {
+            rankedMovies = await searchMoviesSmart(roomMovieSearch, { includePeople: false });
           }
 
-          const res = await fetch(searchUrl);
-          const data = await res.json();
-          const top5 = data.results.slice(0, 5);
-          
+          const topResults = rankedMovies.slice(0, 8);
           const detailedResults = await Promise.all(
-            top5.map(async (m) => {
+            topResults.map(async (m) => {
               const dRes = await fetch(`${BASE_URL}/movie/${m.id}?api_key=${TMDB_API_KEY}&language=pt-BR&append_to_response=credits`);
               return await dRes.json();
             })
@@ -630,32 +1151,82 @@ export default function App() {
     return () => clearTimeout(delayDebounceFn);
   }, [roomMovieSearch]);
 
+  useEffect(() => {
+    const timer = setTimeout(async () => {
+      if (sessionNominateSearch.trim().length >= 2) {
+        const res = await searchMoviesSmart(sessionNominateSearch, { includePeople: false });
+        setSessionNominateSuggestions(res.slice(0, 6));
+      } else {
+        setSessionNominateSuggestions([]);
+      }
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [sessionNominateSearch]);
+
   const loadMovies = async (pageNum, reset = false) => {
     const reqId = ++catalogReqId.current;
     setIsLoadingMovies(true);
-    if (reset) catalogCursor.current = { year: new Date().getFullYear(), page: 0, totalPages: 1 };
+    if (reset) catalogCursor.current = { phase: 'recent', page: 0, totalPages: 1 };
     const cur = catalogCursor.current;
-    const thisYear = new Date().getFullYear();
-    const today = new Date().toISOString().split('T')[0];
+
+    const now = new Date();
+    const today = now.toISOString().split('T')[0];
+    const cutoffObj = new Date(now);
+    cutoffObj.setMonth(cutoffObj.getMonth() - 18);
+    const cutoffDate = cutoffObj.toISOString().split('T')[0];
+
     const genreParam = genreFilter === '' ? '' : `&with_genres=${genreFilter}`;
+    const rankRecentFame = (list) => {
+      const nowMs = Date.now();
+      return [...list].sort((a, b) => {
+        const score = (m) => {
+          const pop = Number(m.popularity) || 0;
+          const votes = Math.min(Number(m.vote_count) || 0, 5000) / 50;
+          const relMs = Date.parse(m.release_date || '') || 0;
+          const daysOld = relMs > 0 ? Math.max(0, (nowMs - relMs) / 86400000) : 540;
+          const recencyBonus = Math.max(0, 120 - daysOld * 0.25);
+          return pop + votes + recencyBonus;
+        };
+        return score(b) - score(a);
+      });
+    };
+
     let collected = [];
     try {
       let guard = 0;
-      while (collected.length < 12 && guard < 4 && cur.year >= 1950) {
+      while (collected.length < 15 && guard < 5) {
         guard++;
-        if (cur.page >= cur.totalPages) { cur.year -= 1; cur.page = 0; cur.totalPages = 1; }
+        if (cur.page >= cur.totalPages) {
+          if (cur.phase === 'recent') {
+            cur.phase = 'catalog';
+            cur.page = 0;
+            cur.totalPages = 1;
+          } else {
+            break;
+          }
+        }
         cur.page += 1;
-        const minVotes = cur.year === thisYear ? 80 : 300;
-        const dateLimit = cur.year === thisYear ? `&primary_release_date.lte=${today}` : '';
-        const url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&include_adult=false&sort_by=vote_count.desc&primary_release_year=${cur.year}${dateLimit}&vote_count.gte=${minVotes}${genreParam}&page=${cur.page}`;
+
+        const isRecent = cur.phase === 'recent';
+        const minVotes = isRecent ? (genreFilter ? 80 : 150) : (genreFilter ? 200 : 500);
+        const dateFilter = isRecent
+          ? `&release_date.gte=${cutoffDate}&release_date.lte=${today}`
+          : `&release_date.lt=${cutoffDate}`;
+
+        const url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&region=BR&include_adult=false&include_video=false&sort_by=popularity.desc${dateFilter}&vote_count.gte=${minVotes}${genreParam}&page=${cur.page}`;
         const res = await fetch(url);
         const data = await res.json();
         cur.totalPages = Math.min(data.total_pages || 1, 500);
-        collected.push(...(data.results || []).filter(m => m.poster_path));
+
+        const relevant = (data.results || []).filter(
+          m => m.poster_path && m.overview && m.overview.trim().length > 0
+        );
+        collected.push(...(isRecent ? rankRecentFame(relevant) : relevant));
       }
+
       if (reqId !== catalogReqId.current) return;
       if (reset) {
-        setMovies(collected);
+        setMovies(Array.from(new Map(collected.map(m => [m.id, m])).values()));
       } else {
         setMovies(prev => {
           const newMovies = [...prev, ...collected];
@@ -754,12 +1325,384 @@ export default function App() {
     setAiLoadingMore(false);
   };
 
+  const handleTrainLive = async (e) => {
+    e.preventDefault();
+    const cleanPhrase = trainPhrase.replace(/\s+/g, ' ').trim();
+    if (!cleanPhrase) return showToast('Digite uma frase de exemplo para treinar.', 'error');
+    if (!supabase || !session?.user?.id) {
+      const ok = trainNewSample(cleanPhrase, trainIntent);
+      if (ok) {
+        setModelStats(getModelStats());
+        showToast('Modelo local treinado com a nova frase!');
+        setTrainPhrase('');
+      }
+      return;
+    }
+
+    const { error } = await supabase
+      .from('ai_training_samples')
+      .upsert(
+        [{
+          phrase: cleanPhrase.toLowerCase(),
+          intent: trainIntent,
+          created_by: session.user.id
+        }],
+        { onConflict: 'phrase,intent', ignoreDuplicates: true }
+      );
+
+    if (error?.code === '23505') {
+      showToast('Essa frase já estava treinada nessa categoria.');
+      setTrainPhrase('');
+      return;
+    }
+
+    if (error) {
+      showToast(`Erro ao salvar treinamento na nuvem: ${error.message}`, 'error');
+      return;
+    }
+
+    await syncCloudTraining();
+    showToast('Treinamento salvo na nuvem! Outros usuários já poderão usar.');
+    setTrainPhrase('');
+  };
+
+  const handleResetTraining = async () => {
+    if (!supabase || !session?.user?.id) {
+      resetCustomTraining();
+      setModelStats(getModelStats());
+      showToast('Treinamento restaurado para a base original.');
+      return;
+    }
+
+    const { error } = await supabase
+      .from('ai_training_samples')
+      .delete()
+      .eq('created_by', session.user.id);
+
+    if (error) {
+      showToast(`Erro ao resetar treinamento: ${error.message}`, 'error');
+      return;
+    }
+
+    await syncCloudTraining();
+    showToast('Seus treinamentos na nuvem foram removidos.');
+  };
+
+  const handleSendChat = async (customText) => {
+    const prompt = String(customText ?? chatInput).trim();
+    if (!prompt || chatThinking) return;
+
+    setChatTab('chat');
+    const userMsg = { id: `u-${Date.now()}`, role: 'user', text: prompt };
+    setChatMessages(prev => [...prev, userMsg]);
+    if (!customText) setChatInput('');
+    setChatThinking(true);
+
+    try {
+      const { intent, confidence } = classifyIntent(prompt);
+      const entities = extractEntities(prompt);
+      setLastChatContext({ prompt, intent });
+      const badge = `${INTENT_LABELS[intent] || 'NLP Local'} (${Math.round(confidence * 100)}%)`;
+
+      let replyText = '';
+      let replyMovies = [];
+      let canTeachFallback = false;
+
+      const cleanPrompt = normalizeText(prompt);
+      const hasPersonalMarker = /\b(eu|meu|minha|meus|minhas|mim|diario|avaliei|assisti|registrei|dei nota)\b/.test(cleanPrompt);
+      const isGlobalCatalogQuery = /\b(tmdb|catalogo|lancamento|lancamentos|estreia|estreias|cartaz|todos os tempos)\b/.test(cleanPrompt);
+
+      const isGuideQuery =
+        /(criar.*sala|nova.*sala|entrar.*sala|codigo.*sala|trocar.*perfil|mudar.*perfil|foto.*perfil|avatar|editar.*nome|como funciona|funcionalidades|o que o site faz|sobre o site)/.test(cleanPrompt);
+
+      const isPersonalDiaryQuery =
+        !isGlobalCatalogQuery && (
+          /(vi por ultimo|avaliei por ultimo|ultima avaliacao|genero favorito|o que eu mais assisto|filme mais bem avaliado por mim|minha maior nota|minha melhor nota|meu filme favorito|(?:ultimo|ultima|mais recente).*(?:avaliei|assisti|registrei|diario|que vi\b))/.test(cleanPrompt) ||
+          (hasPersonalMarker && /(mais bem avaliado|melhor nota|maior nota|nota 5|ultimo|ultima|mais recente|filme favorito)/.test(cleanPrompt))
+        );
+
+      const isDirectPersonalOrGuide = isGuideQuery || isPersonalDiaryQuery;
+
+      if (isDirectPersonalOrGuide) {
+        replyText = answerFromLocalKnowledge(prompt, { diary, watchlist, rooms });
+      }
+      else if (intent === 'recomendar_nota') {
+        const extraParams = [];
+        const filterLabels = [];
+        if (entities.genreId) {
+          extraParams.push(`&with_genres=${entities.genreId}`);
+          filterLabels.push(`**${entities.genreName}**`);
+        }
+        if (entities.streaming?.id) {
+          extraParams.push(`&with_watch_providers=${entities.streaming.id}&watch_region=BR`);
+          filterLabels.push(`em **${entities.streaming.name}**`);
+        }
+        if (entities.country?.code) {
+          extraParams.push(`&with_origin_country=${entities.country.code}`);
+          filterLabels.push(`de **${entities.country.name}**`);
+        }
+        if (entities.decade) {
+          const startYear = entities.decade.length === 2 ? 1900 + Number(entities.decade) : Number(entities.decade);
+          extraParams.push(`&primary_release_date.gte=${startYear}-01-01&primary_release_date.lte=${startYear + 9}-12-31`);
+          filterLabels.push(`dos **anos ${entities.decade}**`);
+        } else if (entities.year) {
+          extraParams.push(`&primary_release_year=${entities.year}`);
+          filterLabels.push(`de **${entities.year}**`);
+        }
+        const minVotes = (entities.streaming || entities.country || entities.year || entities.decade) ? 100 : 500;
+        const res = await fetch(`${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&include_adult=false&sort_by=vote_average.desc&vote_count.gte=${minVotes}${extraParams.join('')}&page=1`);
+        const data = await res.json();
+        const ranked = rankByTfIdfCosine((data.results || []).filter(m => m.poster_path), diary, prompt);
+        replyMovies = ranked.slice(0, 6);
+        replyText = replyMovies.length === 0
+          ? `Não encontrei filmes no TMDB com esses filtros (${filterLabels.join(' • ')}). Tente remover algum filtro!`
+          : filterLabels.length > 0
+            ? `Filtrei os filmes (${filterLabels.join(' • ')}) com as maiores notas no TMDB (mínimo de ${minVotes} votos) e reordenei localmente por afinidade TF-IDF com o seu diário:`
+            : 'Aqui estão os filmes mais bem avaliados no TMDB, ranqueados localmente pelo seu perfil de gosto:';
+      }
+      else if (intent === 'recomendar_similar') {
+        const target = entities.subject || prompt;
+        const found = await searchMoviesSmart(target, { includePeople: false });
+        if (found.length === 0) {
+          replyText = `Não encontrei nenhum filme chamado "${target}" no catálogo para usar como referência. Tente escrever o título completo!`;
+          canTeachFallback = true;
+        } else {
+          const base = found[0];
+          const [simRes, recRes] = await Promise.all([
+            fetch(`${BASE_URL}/movie/${base.id}/similar?api_key=${TMDB_API_KEY}&language=pt-BR&page=1`).then(r => r.json()),
+            fetch(`${BASE_URL}/movie/${base.id}/recommendations?api_key=${TMDB_API_KEY}&language=pt-BR&page=1`).then(r => r.json())
+          ]);
+          const pool = Array.from(new Map([...(recRes.results || []), ...(simRes.results || [])].filter(m => m.poster_path && m.id !== base.id).map(m => [m.id, m])).values());
+          const refContext = `${base.title} ${base.overview || ''}`;
+          replyMovies = rankByTfIdfCosine(pool, diary, refContext).slice(0, 6);
+          replyText = `Usei **${base.title}** (${base.release_date?.split('-')[0] || 'N/A'}) como vetor de referência local e calculei a similaridade de cosseno (TF-IDF) cruzada com suas notas no diário:`;
+        }
+      } 
+      else if (intent === 'lancamentos') {
+        const today = new Date().toISOString().split('T')[0];
+        const targetYear = entities.year || new Date().getFullYear();
+        const extraParams = [];
+        const filterLabels = [];
+        if (entities.genreId) {
+          extraParams.push(`&with_genres=${entities.genreId}`);
+          filterLabels.push(`**${entities.genreName}**`);
+        }
+        if (entities.streaming?.id) {
+          extraParams.push(`&with_watch_providers=${entities.streaming.id}&watch_region=BR`);
+          filterLabels.push(`em **${entities.streaming.name}**`);
+        }
+        if (entities.country?.code) {
+          extraParams.push(`&with_origin_country=${entities.country.code}`);
+          filterLabels.push(`de **${entities.country.name}**`);
+        }
+        const minVotes = (entities.streaming || entities.country) ? 10 : 40;
+        const res = await fetch(`${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&region=BR&include_adult=false&sort_by=popularity.desc&primary_release_year=${targetYear}&primary_release_date.lte=${today}&vote_count.gte=${minVotes}${extraParams.join('')}&page=1`);
+        const data = await res.json();
+        replyMovies = rankByTfIdfCosine((data.results || []).filter(m => m.poster_path), diary, prompt).slice(0, 6);
+        replyText = replyMovies.length === 0
+          ? `Não encontrei lançamentos de ${targetYear}${filterLabels.length ? ` (${filterLabels.join(' • ')})` : ''} no TMDB com esses filtros.`
+          : filterLabels.length > 0
+            ? `Estes são os lançamentos de ${targetYear} (${filterLabels.join(' • ')}), priorizados localmente para o seu perfil:`
+            : `Estes são os lançamentos mais recentes de ${targetYear} no catálogo, priorizados localmente para o seu perfil:`;
+      }
+      else if (intent === 'sinopse') {
+        const target = entities.subject || prompt;
+        const found = await searchMoviesSmart(target, { includePeople: false });
+        if (found.length === 0) {
+          replyText = `Não encontrei o filme "${target}" no catálogo. Verifique o nome e tente novamente.`;
+          canTeachFallback = true;
+        } else {
+          const dRes = await fetch(`${BASE_URL}/movie/${found[0].id}?api_key=${TMDB_API_KEY}&language=pt-BR&append_to_response=credits,watch/providers`);
+          const movie = await dRes.json();
+          const diaryEntry = diary.find(d => String(d.tmdb_id) === String(movie.id));
+          const director = movie.credits?.crew?.find(c => c.job === 'Director')?.name || 'N/A';
+          const castList = movie.credits?.cast?.slice(0, 4).map(a => a.name).join(', ') || 'N/A';
+          const releaseYear = movie.release_date?.split('-')[0] || 'N/A';
+          const formattedReleaseDate = movie.release_date ? movie.release_date.split('-').reverse().join('/') : 'N/A';
+          const runtimeText = formatRuntime(movie.runtime) || 'N/A';
+          const genresText = movie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ') || 'N/A';
+          const countryCode = movie.origin_country?.[0] || movie.production_countries?.[0]?.iso_3166_1 || '';
+          const originText = countryName(countryCode) || 'N/A';
+          const providersText = summarizeProviders(movie['watch/providers']?.results?.BR, { includePaid: true });
+
+          if (entities.asksReleaseYear) {
+            replyText =
+              `O filme **${movie.title}** foi lançado em **${releaseYear}**` +
+              (formattedReleaseDate !== 'N/A' ? ` (data oficial: **${formattedReleaseDate}**)` : '') +
+              `.\n\n` +
+              `• **Direção:** ${director}\n` +
+              `• **Gêneros:** ${genresText}\n` +
+              `• **Nota no TMDB:** ★ ${movie.vote_average ? movie.vote_average.toFixed(1) : 'N/A'}`;
+          } else if (entities.asksEnding) {
+            replyText = `O banco de metadados do TMDB não armazena análises de final ou spoilers, e como sou um modelo local não invento teorias externas. Porém, aqui está a sinopse oficial de **${movie.title}** (${releaseYear}):\n\n"${movie.overview || 'Sinopse indisponível em português.'}"${diaryEntry?.review ? `\n\nSua resenha salva no Diário: "${diaryEntry.review}"` : ''}`;
+          } else {
+            replyText =
+              `**${movie.title}** (${releaseYear}) • ★ ${movie.vote_average?.toFixed(1)} TMDB • ${runtimeText}\n` +
+              `• **Gêneros:** ${genresText}\n` +
+              `• **Direção:** ${director}\n` +
+              `• **Elenco:** ${castList}\n` +
+              `• **Origem:** ${originText}\n` +
+              (providersText ? `• **Onde assistir (BR):** ${providersText}\n` : '') +
+              (diaryEntry ? `• **Seu Diário:** Nota ★ ${diaryEntry.rating}/5${diaryEntry.review ? ` — "${diaryEntry.review}"` : ''}\n` : '') +
+              `\n**Sinopse:** ${movie.overview || 'Sinopse indisponível em português no TMDB.'}`;
+          }
+          replyMovies = [movie];
+        }
+      } 
+      else if (intent === 'onde_assistir') {
+        const target = entities.subject || prompt;
+        const found = await searchMoviesSmart(target, { includePeople: false });
+        if (found.length === 0) {
+          replyText = `Não localizei "${target}" no catálogo para checar os streamings.`;
+          canTeachFallback = true;
+        } else {
+          const dRes = await fetch(`${BASE_URL}/movie/${found[0].id}?api_key=${TMDB_API_KEY}&language=pt-BR&append_to_response=watch/providers`);
+          const movie = await dRes.json();
+          const br = movie['watch/providers']?.results?.BR;
+          const streamingText = summarizeProviders(br, { includePaid: true });
+          replyText = streamingText
+            ? `No Brasil, **${movie.title}** está disponível em: **${streamingText}**.`
+            : `No momento, **${movie.title}** não aparece disponível em catálogos de streaming no Brasil segundo o TMDB.`;
+          replyMovies = [movie];
+        }
+      } 
+      else if (intent === 'ator_diretor') {
+        const target = entities.subject || prompt;
+        const pRes = await fetch(`${BASE_URL}/search/person?api_key=${TMDB_API_KEY}&language=pt-BR&query=${encodeURIComponent(target)}&page=1`);
+        const pData = await pRes.json();
+        const person = pData.results?.[0];
+        if (!person) {
+          replyText = `Não encontrei nenhum ator ou diretor chamado "${target}".`;
+          canTeachFallback = true;
+        } else {
+          const cRes = await fetch(`${BASE_URL}/person/${person.id}/movie_credits?api_key=${TMDB_API_KEY}&language=pt-BR`);
+          const cData = await cRes.json();
+          const combined = [...(cData.cast || []), ...(cData.crew || []).filter(c => c.job === 'Director')];
+          const unique = Array.from(new Map(combined.filter(m => m.poster_path).map(m => [m.id, m])).values());
+          replyMovies = rankByTfIdfCosine(unique, diary, prompt).slice(0, 6);
+          replyText = `Encontrei **${person.name}**! Aqui estão os principais filmes ligados a essa pessoa, ordenados pela afinidade com o seu diário:`;
+        }
+      } 
+      else if (intent === 'minha_lista') {
+        if (watchlist.length === 0) {
+          replyText = 'Sua lista "Para ver depois" está vazia no momento! Salve alguns filmes no Catálogo para eu escolher por você.';
+        } else {
+          await ensureMeta(watchlist.map(w => w.tmdb_id));
+          let pool = watchlist;
+          if (entities.genreName) {
+            const byGenre = watchlist.filter(w => {
+              const g = formatGenreList(profileMeta[String(w.tmdb_id)]?.genre || '');
+              return norm(g).includes(norm(entities.genreName));
+            });
+            if (byGenre.length > 0) pool = byGenre;
+          }
+          const chosen = pool[Math.floor(Math.random() * pool.length)];
+          replyText = entities.genreName
+            ? `Analisei sua Watchlist (${watchlist.length} filmes) filtrando por **${entities.genreName}** e escolhi **${chosen.title}** para você assistir hoje!`
+            : `Analisei sua Watchlist (${watchlist.length} filmes salvos) e minha escolha para você hoje é **${chosen.title}**:`;
+          replyMovies = [{ id: chosen.tmdb_id, title: chosen.title, poster_path: chosen.poster_path }];
+        }
+      } 
+      else if (intent === 'match_sala') {
+        if (rooms.length === 0) {
+          replyText = 'Você ainda não participa de nenhuma Sala compartilhada. Crie uma na aba "Salas" e convide alguém pelo código!';
+        } else {
+          const roomIds = rooms.map(r => r.id);
+          const [{ data: members }, { data: votes }, { data: rMovies }] = await Promise.all([
+            supabase.from('membros_sala').select('sala_id, user_id, user_name').in('sala_id', roomIds),
+            supabase.from('room_session_votes').select('*').in('room_id', roomIds),
+            supabase.from('room_movies').select('room_id, title, rating, user_name').in('room_id', roomIds)
+          ]);
+          const memberIds = [...new Set((members || []).map(m => m.user_id))];
+          const { data: allWl } = await supabase.from('watchlist').select('*').in('user_id', memberIds);
+
+          const matched = [];
+          rooms.forEach(r => {
+            const rMembers = (members || []).filter(m => m.sala_id === r.id);
+            const rMemberSet = new Set(rMembers.map(m => m.user_id));
+            const countMap = new Map();
+            (allWl || []).filter(w => rMemberSet.has(w.user_id)).forEach(w => {
+              const key = String(w.tmdb_id);
+              if (!countMap.has(key)) countMap.set(key, { ...w, users: new Set() });
+              countMap.get(key).users.add(w.user_id);
+            });
+            countMap.forEach(item => {
+              if (item.users.size >= 2) matched.push({ id: item.tmdb_id, title: item.title, poster_path: item.poster_path, roomName: r.name });
+            });
+          });
+
+          const matchedRoom = rooms.find(r => norm(cleanPrompt).includes(norm(r.name)));
+          if (matched.length > 0) {
+            replyMovies = matched.slice(0, 6);
+            replyText = `Deu Match! Encontrei **${matched.length} filme(s)** em comum na lista "Para ver depois" dos membros das suas salas (como **${matched[0].roomName}**):`;
+          } else if ((votes || []).length > 0) {
+            const uniqueVotes = Array.from(new Map(votes.map(v => [v.tmdb_id, { id: v.tmdb_id, title: v.title, poster_path: v.poster_path }])).values());
+            replyMovies = uniqueVotes.slice(0, 6);
+            replyText = 'Ainda não há filmes idênticos nas Watchlists individuais, mas encontrei estas indicações na Próxima Sessão das suas salas:';
+          } else if (matchedRoom) {
+            const mList = (members || []).filter(m => m.sala_id === matchedRoom.id).map(m => (m.user_name || 'Usuário').split(' ')[0]);
+            const rmCount = (rMovies || []).filter(m => m.room_id === matchedRoom.id).length;
+            replyText = `Sala **${matchedRoom.name}** (código **${matchedRoom.room_code || 'N/A'}**): ${mList.length ? `membros ${mList.join(', ')} • ` : ''}${rmCount} avaliação(ões) registrada(s) e sem Match pendente nas listas agora.`;
+          } else {
+            const roomSummary = rooms.map(r => `${r.name} (código ${r.room_code || 'N/A'})`).join(', ');
+            replyText = `Você participa de ${rooms.length} sala(s): **${roomSummary}**. No momento não há filmes em comum nas Watchlists dos membros nem indicações na Próxima Sessão.`;
+          }
+        }
+      } 
+      else if (intent === 'meu_perfil') {
+        const localAnswer = answerFromLocalKnowledge(prompt, { diary, watchlist, rooms });
+        if (diary.length === 0 || /(ultimo|ultima|mais bem avaliado|melhor nota|maior nota|nota 5|genero favorito|meu genero)/.test(cleanPrompt)) {
+          replyText = localAnswer;
+        } else {
+          const avg = (diary.reduce((acc, d) => acc + Number(d.rating || 0), 0) / diary.length).toFixed(1);
+          replyText = `${localAnswer}\n\n• **Total assistido:** ${diary.length} filme(s)\n• **Sua média geral:** ★ ${avg} / 5.0`;
+        }
+      } 
+      else if (intent === 'ajuda_site') {
+        replyText = answerFromLocalKnowledge(prompt, { diary, watchlist, rooms });
+      } 
+      else {
+        const found = await searchMoviesSmart(entities.subject || prompt, { includePeople: true });
+        replyMovies = rankByTfIdfCosine(found, diary, prompt).slice(0, 6);
+        replyText = replyMovies.length > 0
+          ? `Processamento semântico local concluído! Ordenei os resultados mais relevantes para "${prompt}" com base no seu perfil:`
+          : `Não encontrei resultados para "${prompt}". Tente citar o nome de um filme, gênero ou pedir recomendações por nota!`;
+        if (replyMovies.length === 0) canTeachFallback = true;
+      }
+
+      recordImplicitUsage(prompt, intent, replyMovies[0]?.title || '');
+      setModelStats(getModelStats());
+
+      setChatMessages(prev => [
+        ...prev,
+        {
+          id: `b-${Date.now()}`,
+          role: 'bot',
+          intentBadge: badge,
+          text: replyText,
+          movies: replyMovies,
+          canTeachFallback,
+          sourcePrompt: prompt,
+          suggestedIntent: intent
+        }
+      ]);
+    } catch (e) {
+      setChatMessages(prev => [
+        ...prev,
+        { id: `b-${Date.now()}`, role: 'bot', intentBadge: 'Aviso Local', text: 'Tive um problema ao consultar os metadados do filme agora. Tente novamente em instantes!', movies: [] }
+      ]);
+    } finally {
+      setChatThinking(false);
+    }
+  };
+
   const filteredDiary = diary.filter(d => matchesProfileSearch(d, profileMeta[String(d.tmdb_id)], profileQuery));
   const filteredWatchlist = watchlist.filter(w => matchesProfileSearch(w, profileMeta[String(w.tmdb_id)], profileQuery));
 
   const finalDiary = filteredDiary.filter(entry => {
     const meta = profileMeta[String(entry.tmdb_id)] || {};
-    const genresStr = entry.genre && entry.genre !== 'N/A' ? entry.genre : (meta.genre || '');
+    const rawGenresStr = entry.genre && entry.genre !== 'N/A' ? entry.genre : (meta.genre || '');
+    const genresStr = formatGenreList(rawGenresStr);
     const matchesGenre = profileGenreFilter === '' || genresStr.toLowerCase().includes(profileGenreFilter.toLowerCase());
     const matchesRating = profileRatingFilter === 0 || Number(entry.rating) === profileRatingFilter;
     return matchesGenre && matchesRating;
@@ -776,7 +1719,11 @@ export default function App() {
     if (alreadyClean) loadMovies(1, true);
   };
 
-  const openModal = async (id) => {
+  const openModal = async (id, chatClickMeta = null) => {
+    if (chatClickMeta?.prompt && chatClickMeta?.intent) {
+      recordImplicitUsage(chatClickMeta.prompt, chatClickMeta.intent, chatClickMeta.movieTitle || '');
+      setModelStats(getModelStats());
+    }
     setSelectedMovie(null);
     setIsModalOpen(true);
     let existingEntry;
@@ -802,11 +1749,13 @@ export default function App() {
       if (isSaved) {
         await supabase.from('watchlist').delete().match({ user_id: session.user.id, tmdb_id: movieId });
         setWatchlist(watchlist.filter(w => w.tmdb_id !== movieId));
+        setRoomMemberWatchlists(prev => prev.filter(w => !(w.user_id === session.user.id && String(w.tmdb_id) === movieId)));
         showToast('Removido da sua lista');
       } else {
         const newEntry = { user_id: session.user.id, tmdb_id: movieId, title: selectedMovie.title, poster_path: selectedMovie.poster_path };
         await supabase.from('watchlist').insert([newEntry]);
         setWatchlist([...watchlist, newEntry]);
+        setRoomMemberWatchlists(prev => [...prev, newEntry]);
         showToast('Adicionado à sua lista!');
       }
     } catch (e) {}
@@ -820,7 +1769,7 @@ export default function App() {
     const director = selectedMovie.credits?.crew?.find(c => c.job === 'Director')?.name || 'N/A';
     const actors = selectedMovie.credits?.cast?.slice(0, 3).map(a => a.name).join(', ') || 'N/A';
     const year = selectedMovie.release_date?.split('-')[0] || 'N/A';
-    const genre = selectedMovie.genres?.map(g => g.name).join(', ') || 'N/A';
+    const genre = selectedMovie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ') || 'N/A';
     const userName = session.user.user_metadata?.full_name || session.user.email.split('@')[0];
     const countryCode = selectedMovie.origin_country?.[0] || selectedMovie.production_countries?.[0]?.iso_3166_1 || '';
     const country = countryName(countryCode) || 'N/A';
@@ -857,11 +1806,9 @@ export default function App() {
 
         let result = await write(fullEntry);
         if (result.error) {
-            console.warn(`Fallback acionado para a tabela ${tableName}:`, result.error);
             result = await write(safeEntry);
         }
         if (result.error) {
-            console.error(`Falha ao salvar em ${tableName}:`, result.error);
             throw new Error(`[${tableName}] ${result.error.message}`);
         }
     };
@@ -887,11 +1834,9 @@ export default function App() {
         setIsModalOpen(false);
       }
     } catch (e) {
-      console.error('Erro ao salvar avaliação:', e);
       showToast(`Não foi possível salvar: ${e.message}`, 'error');
     }
   };
-
 
   const fetchRooms = async () => {
     const { data: mData, error } = await supabase
@@ -920,11 +1865,81 @@ export default function App() {
     }
   };
 
-  const fetchRoomMembers = async (roomId) => {
+  const fetchRoomMembers = async (roomId, ownerId = null) => {
     const { data } = await supabase.from('membros_sala').select('user_id, user_name').eq('sala_id', roomId);
-    if (data) {
-      const uniqueMembers = Array.from(new Map(data.map(m => [m.user_id, m])).values());
-      setRoomMembersData(uniqueMembers);
+    const list = [...(data || [])];
+    if (ownerId && !list.some(m => m.user_id === ownerId)) {
+      list.push({ user_id: ownerId, user_name: 'Criador' });
+    }
+    const uniqueMembers = Array.from(new Map(list.map(m => [m.user_id, m])).values());
+    setRoomMembersData(uniqueMembers);
+    const ids = uniqueMembers.map(m => m.user_id);
+    if (ids.length > 0) {
+      const { data: wlData } = await supabase.from('watchlist').select('*').in('user_id', ids);
+      setRoomMemberWatchlists(wlData || []);
+    } else {
+      setRoomMemberWatchlists([]);
+    }
+  };
+
+  const fetchRoomSessionVotes = async (roomId) => {
+    const { data, error } = await supabase
+      .from('room_session_votes')
+      .select('*')
+      .eq('room_id', roomId)
+      .order('created_at', { ascending: false });
+    if (!error && data) {
+      setRoomSessionVotes(data);
+    }
+  };
+
+  const toggleSessionVote = async (movieObj) => {
+    if (!selectedRoom || !session) return;
+    const tmdbId = String(movieObj.tmdb_id || movieObj.id);
+    const existingVote = roomSessionVotes.find(
+      v => String(v.tmdb_id) === tmdbId && v.user_id === session.user.id
+    );
+    const userName = session.user.user_metadata?.full_name || session.user.email.split('@')[0];
+
+    if (existingVote) {
+      const { error } = await supabase.from('room_session_votes').delete().eq('id', existingVote.id);
+      if (!error) {
+        setRoomSessionVotes(prev => prev.filter(v => v.id !== existingVote.id));
+        showToast('Voto removido da sessão');
+      }
+    } else {
+      const payload = {
+        room_id: selectedRoom.id,
+        tmdb_id: tmdbId,
+        title: movieObj.title,
+        poster_path: movieObj.poster_path || '',
+        user_id: session.user.id,
+        user_name: userName
+      };
+      const { data, error } = await supabase.from('room_session_votes').insert([payload]).select();
+      if (error) {
+        showToast('Erro ao registrar voto. Verifique se a tabela room_session_votes foi criada.', 'error');
+        return;
+      }
+      if (data?.[0]) {
+        setRoomSessionVotes(prev => [data[0], ...prev]);
+        showToast('Topo assistir! Voto confirmado na sala.');
+      }
+      setSessionNominateSearch('');
+      setSessionNominateSuggestions([]);
+    }
+  };
+
+  const removeSessionCandidate = async (tmdbId) => {
+    if (!selectedRoom) return;
+    const { error } = await supabase
+      .from('room_session_votes')
+      .delete()
+      .match({ room_id: selectedRoom.id, tmdb_id: String(tmdbId) });
+    if (!error) {
+      setRoomSessionVotes(prev => prev.filter(v => String(v.tmdb_id) !== String(tmdbId)));
+      if (drawnMatchMovie && String(drawnMatchMovie.tmdb_id) === String(tmdbId)) setDrawnMatchMovie(null);
+      showToast('Filme removido da Próxima Sessão.');
     }
   };
 
@@ -951,7 +1966,7 @@ export default function App() {
     if (!joinRoomCode.trim()) return showToast('Digite o código', 'error');
     const userName = session.user.user_metadata?.full_name || session.user.email.split('@')[0];
     
-    const { data, error } = await supabase.from('rooms').select('*').eq('room_code', joinRoomCode.toUpperCase()).maybeSingle();
+    const { data } = await supabase.from('rooms').select('*').eq('room_code', joinRoomCode.toUpperCase()).maybeSingle();
     
     if (data) { 
       const { error: linkError } = await supabase.from('membros_sala').insert([{ sala_id: data.id, user_id: session.user.id, user_name: userName }]);
@@ -1002,18 +2017,22 @@ export default function App() {
   };
 
   const fetchRoomMovies = async (roomId) => {
-    let { data, error } = await supabase.from('room_movies').select('*').eq('room_id', roomId).order('created_at', { ascending: false });
+    let { data, error } = await supabase.from('room_movies').select('*').eq('room_id', roomId).order('date_watched', { ascending: false });
     if (error) {
       ({ data, error } = await supabase.from('room_movies').select('*').eq('room_id', roomId));
     }
     if (error) { showToast(`Erro ao carregar a sala: ${error.message}`, 'error'); return; }
-    setRoomMovies(byNewest(data || []));
+    setRoomMovies(byNewestWatched(data || []));
   };
 
   const openRoom = (room) => {
     setSelectedRoom(room); 
     fetchRoomMovies(room.id);
-    fetchRoomMembers(room.id);
+    fetchRoomMembers(room.id, room.user_id);
+    fetchRoomSessionVotes(room.id);
+    setDrawnMatchMovie(null);
+    setSessionNominateSearch('');
+    setSessionNominateSuggestions([]);
     setRoomMovieSearch(''); setRoomFilterQuery(''); setRoomMovieSuggestions([]);
     setRoomGenreFilter(''); setRoomRatingFilter(0);
   };
@@ -1022,9 +2041,9 @@ export default function App() {
     setPublicProfile({ name: userName, diary: [], watchlist: [], loading: true });
     setCurrentView('public_profile');
     setPublicProfileTab('diary'); 
-    const { data: dData } = await supabase.from('diary').select('*').eq('user_id', userId).order('created_at', { ascending: false });
+    const { data: dData } = await supabase.from('diary').select('*').eq('user_id', userId).order('date_watched', { ascending: false });
     const { data: wData } = await supabase.from('watchlist').select('*').eq('user_id', userId);
-    setPublicProfile({ name: userName, diary: byNewest(dData || []), watchlist: wData || [], loading: false });
+    setPublicProfile({ name: userName, diary: byNewestWatched(dData || []), watchlist: wData || [], loading: false });
   };
 
   const deleteRoomMovie = async (e, id) => {
@@ -1089,7 +2108,6 @@ export default function App() {
       setAvatarUrl(avatar);
       showToast('Foto de perfil atualizada!');
     } catch (err) {
-      console.error('Erro ao salvar foto:', err);
       showToast('Erro ao atualizar foto. Verifique se a tabela "profiles" foi criada.', 'error');
     } finally {
       e.target.value = '';
@@ -1100,7 +2118,7 @@ export default function App() {
     e.stopPropagation();
     if (!(await askConfirm({ title: 'Remover foto de perfil?', message: 'Sua foto será apagada e voltaremos para o círculo com a inicial do seu nome.', confirmLabel: 'Remover foto' }))) return;
     const { error } = await supabase.from('profiles').delete().eq('user_id', session.user.id);
-    if (error) { console.error('Erro ao remover foto:', error); showToast('Erro ao remover a foto.', 'error'); return; }
+    if (error) { showToast('Erro ao remover a foto.', 'error'); return; }
     setAvatarUrl('');
     showToast('Foto removida. Voltamos ao perfil padrão!');
   };
@@ -1118,6 +2136,7 @@ export default function App() {
     } else {
       await supabase.from('room_movies').update({ user_name: newUserName }).eq('user_id', session.user.id);
       await supabase.from('membros_sala').update({ user_name: newUserName }).eq('user_id', session.user.id);
+      await supabase.from('room_session_votes').update({ user_name: newUserName }).eq('user_id', session.user.id);
       
       showToast('Nome atualizado com sucesso!');
       setIsEditingName(false);
@@ -1126,19 +2145,147 @@ export default function App() {
     setIsUpdatingName(false);
   };
 
-  const sortedRoomMovies = byNewest(roomMovies);
+  const sortedRoomMovies = byNewestWatched(roomMovies);
 
   const groupedRoomMovies = [...sortedRoomMovies.reduce((acc, movie) => {
     const key = String(movie.tmdb_id);
     if (!acc.has(key)) {
       acc.set(key, {
         tmdb_id: movie.tmdb_id, title: movie.title, poster_path: movie.poster_path,
-        director: movie.director, actors: movie.actors, year: movie.year, genre: movie.genre, country: movie.country, reviews: []
+        director: movie.director, actors: movie.actors, year: movie.year,
+        genre: formatGenreList(movie.genre), country: movie.country, reviews: []
       });
     }
     acc.get(key).reviews.push(movie);
     return acc;
-  }, new Map()).values()];
+  }, new Map()).values()]
+    .map(group => ({ ...group, reviews: byNewestWatched(group.reviews) }))
+    .sort((a, b) => {
+      const latestWatchedA = Math.max(...a.reviews.map(r => watchedTime(r)), 0);
+      const latestWatchedB = Math.max(...b.reviews.map(r => watchedTime(r)), 0);
+      if (latestWatchedB !== latestWatchedA) return latestWatchedB - latestWatchedA;
+      const latestCreatedA = Math.max(...a.reviews.map(r => Date.parse(r?.created_at) || 0), 0);
+      const latestCreatedB = Math.max(...b.reviews.map(r => Date.parse(r?.created_at) || 0), 0);
+      return latestCreatedB - latestCreatedA;
+    });
+
+  const memberNameById = new Map(roomMembersData.map(m => [m.user_id, (m.user_name || 'Usuário').split(' ')[0]]));
+  const totalRoomMembers = Math.max(roomMembersData.length, 1);
+
+  const watchlistMatches = (() => {
+    const map = new Map();
+    roomMemberWatchlists.forEach(item => {
+      const key = String(item.tmdb_id);
+      if (!map.has(key)) {
+        map.set(key, { tmdb_id: key, title: item.title, poster_path: item.poster_path, memberIds: new Set() });
+      }
+      map.get(key).memberIds.add(item.user_id);
+    });
+    return [...map.values()]
+      .filter(m => m.memberIds.size >= 2)
+      .map(m => ({
+        ...m,
+        count: m.memberIds.size,
+        names: [...m.memberIds].map(id => memberNameById.get(id) || 'Membro')
+      }))
+      .sort((a, b) => b.count - a.count);
+  })();
+
+  const sessionCandidates = (() => {
+    const map = new Map();
+    roomSessionVotes.forEach(v => {
+      const key = String(v.tmdb_id);
+      if (!map.has(key)) {
+        map.set(key, { tmdb_id: key, title: v.title, poster_path: v.poster_path, voters: [] });
+      }
+      if (!map.get(key).voters.some(x => x.user_id === v.user_id)) {
+        map.get(key).voters.push({ user_id: v.user_id, name: (v.user_name || 'Usuário').split(' ')[0] });
+      }
+    });
+    return [...map.values()].sort((a, b) => b.voters.length - a.voters.length);
+  })();
+
+  const roomAnalytics = (() => {
+    const genreCounts = new Map();
+    let totalGenreHits = 0;
+    groupedRoomMovies.forEach(g => {
+      const meta = profileMeta[String(g.tmdb_id)] || {};
+      const rawStr = (g.genre && g.genre !== 'N/A') ? g.genre : (meta.genre || '');
+      const str = formatGenreList(rawStr);
+      const uniqueGenres = [...new Set(str.split(',').map(x => x.trim()).filter(Boolean))];
+      uniqueGenres.forEach(gen => {
+        genreCounts.set(gen, (genreCounts.get(gen) || 0) + 1);
+        totalGenreHits += 1;
+      });
+    });
+
+    const sortedGenres = [...genreCounts.entries()]
+      .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0], 'pt-BR'));
+
+    const topSlice = sortedGenres.slice(0, 4);
+    const restSlice = sortedGenres.slice(4);
+    const otherCount = restSlice.reduce((acc, [, count]) => acc + count, 0);
+
+    const rawItems = topSlice.map(([name, count]) => ({
+      name,
+      count,
+      isOther: false,
+      extraCount: 0,
+      tooltip: ''
+    }));
+
+    if (otherCount > 0) {
+      rawItems.push({
+        name: 'Outros',
+        count: otherCount,
+        isOther: true,
+        extraCount: restSlice.length,
+        tooltip: restSlice.map(([name, count]) => `${name} (${count})`).join(', ')
+      });
+    }
+
+    let topGenres = [];
+    if (totalGenreHits > 0 && rawItems.length > 0) {
+      const exactPcts = rawItems.map(item => (item.count / totalGenreHits) * 100);
+      const floored = exactPcts.map(Math.floor);
+      let remainder = 100 - floored.reduce((acc, v) => acc + v, 0);
+
+      if (remainder > 0) {
+        const byFraction = exactPcts
+          .map((val, idx) => ({ idx, frac: val - floored[idx] }))
+          .sort((a, b) => b.frac - a.frac);
+        for (let i = 0; i < remainder; i++) {
+          floored[byFraction[i % byFraction.length].idx] += 1;
+        }
+      } else if (remainder < 0) {
+        const byFraction = exactPcts
+          .map((val, idx) => ({ idx, frac: val - floored[idx] }))
+          .sort((a, b) => a.frac - b.frac);
+        for (let i = 0; i < Math.abs(remainder); i++) {
+          const targetIdx = byFraction[i % byFraction.length].idx;
+          if (floored[targetIdx] > 0) floored[targetIdx] -= 1;
+        }
+      }
+
+      topGenres = rawItems.map((item, idx) => ({
+        ...item,
+        pct: floored[idx]
+      }));
+    }
+
+    const sharedGroups = groupedRoomMovies.filter(g => g.reviews.length >= 2);
+    let affinityPct = null;
+    if (sharedGroups.length > 0) {
+      const diffs = sharedGroups.map(g => {
+        const vals = g.reviews.map(r => Number(r.rating || 0));
+        const spread = Math.max(...vals) - Math.min(...vals);
+        return Math.max(0, 1 - spread / 4);
+      });
+      affinityPct = Math.round((diffs.reduce((a, b) => a + b, 0) / diffs.length) * 100);
+    }
+
+    return { topGenres, affinityPct, sharedCount: sharedGroups.length };
+  })();
 
   const filteredGroupedRoomMovies = groupedRoomMovies.filter(group => matchesProfileSearch({
     title: group.title, director: group.director, actors: group.actors, genre: group.genre, country: group.country, year: group.year,
@@ -1151,7 +2298,8 @@ export default function App() {
 
   const finalRoomMovies = filteredGroupedRoomMovies.filter(group => {
     const meta = profileMeta[String(group.tmdb_id)] || {};
-    const genresStr = group.genre && group.genre !== 'N/A' ? group.genre : (meta.genre || '');
+    const rawGenresStr = group.genre && group.genre !== 'N/A' ? group.genre : (meta.genre || '');
+    const genresStr = formatGenreList(rawGenresStr);
     const matchesGenre = roomGenreFilter === '' || genresStr.toLowerCase().includes(roomGenreFilter.toLowerCase());
     const matchesRating = roomRatingFilter === 0 || group.reviews.some(r => Number(r.rating) === roomRatingFilter);
     return matchesGenre && matchesRating;
@@ -1199,28 +2347,25 @@ export default function App() {
         </div>
       </nav>
 
-      <main className="pb-12 max-w-7xl mx-auto p-4 md:p-6">
+      <main className="pb-24 max-w-7xl mx-auto p-4 md:p-6">
         {(currentView === 'home' || currentView === 'search') && (
           <div className="animate-in fade-in">
             <div className="flex flex-col md:flex-row md:items-end justify-between mb-6 gap-4">
               <div>
                 <h1 className="text-3xl font-bold mb-2 text-white">{currentView === 'home' ? 'Explorar Catálogo' : `Buscando: "${searchQuery}"`}</h1>
-                <p className="text-slate-400">{currentView === 'home' ? 'Lançamentos mais recentes e mais conhecidos, do ano atual para trás.' : 'Resultados inteligentes baseados na sua pesquisa.'}</p>
+                <p className="text-slate-400">{currentView === 'home' ? 'Lançamentos mais recentes e mais conhecidos no Brasil e no mundo.' : 'Resultados inteligentes baseados na sua pesquisa.'}</p>
               </div>
             </div>
             
             {currentView === 'home' && (
-              <div className="flex gap-2 overflow-x-auto pb-3 mb-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                 {GENRES.map(g => (
-                    <button 
-                       key={g.id} 
-                       onClick={() => { setGenreFilter(g.id); setSearchQuery(''); }}
-                       className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${genreFilter === g.id ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/20' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
-                    >
-                       {g.name}
-                    </button>
-                 ))}
-              </div>
+              <GenreFilterBar
+                items={GENRES.map(g => ({ ...g, matchValue: g.id }))}
+                selectedValue={genreFilter}
+                onSelect={(g) => { setGenreFilter(g.id); setSearchQuery(''); }}
+                inactiveBg="bg-slate-900"
+                fadeFrom="from-slate-950"
+                className="mb-4"
+              />
             )}
             
             {movies.length === 0 && isLoadingMovies ? (
@@ -1249,28 +2394,43 @@ export default function App() {
         )}
 
         {currentView === 'ai' && (
-          <div className="animate-in fade-in">
-            <h1 className="text-3xl font-bold mb-2 flex items-center gap-3 text-white"><Sparkles className="text-rose-600" /> Recomendações da IA</h1>
-            <p className="text-slate-400 mb-8">Nossa inteligência analisa os filmes que você avaliou com notas 4 e 5 no seu diário e explica por que cada sugestão apareceu para você.</p>
-
+          <div className="animate-in fade-in space-y-10 relative">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h1 className="text-3xl font-bold flex items-center gap-3 text-white mb-2">
+                  <Sparkles className="text-rose-600" /> Recomendações Inteligentes
+                </h1>
+                <p className="text-slate-400">
+                  Sugestões personalizadas com base nos seus filmes favoritos — ou clique no botão circular do <span className="text-rose-400 font-semibold">WatchBot</span> no canto para conversar com a IA local.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => { setIsChatOpen(true); setChatTab('chat'); }}
+                className="self-start md:self-auto bg-slate-900 hover:bg-rose-600/20 text-rose-400 border border-rose-600/40 px-4 py-2 rounded-full text-xs font-bold flex items-center gap-2 transition-colors"
+              >
+                <Bot size={16} /> Abrir WatchBot Local
+              </button>
+            </div>
+            
             {aiLoading ? (
               <div className="text-center py-20 bg-slate-900 rounded-xl border border-slate-800 flex flex-col items-center">
-                 <Sparkles className="animate-pulse text-rose-600 mb-4" size={48} />
-                 <h2 className="text-xl font-bold mb-2 text-white">Analisando o seu gosto...</h2>
-                 <p className="text-slate-400">Cruzando dados do seu Histórico.</p>
+                 <Sparkles className="animate-pulse text-rose-600 mb-3" size={48} />
+                 <h3 className="text-xl font-bold text-white mb-2">A IA está analisando seu gosto...</h3>
+                 <p className="text-slate-400 text-sm">Cruzando suas avaliações de 4 e 5 estrelas com o catálogo.</p>
               </div>
             ) : (aiSections.length === 0 && aiGeneral.length === 0) ? (
-              <div className="text-center py-20 bg-slate-900 rounded-xl border border-slate-800">
-                <Sparkles size={48} className="text-slate-600 mx-auto mb-4" />
-                <h2 className="text-xl font-bold mb-2 text-white">Sem dados suficientes</h2>
-                <p className="text-slate-400 max-w-md mx-auto">Para que eu entenda o que você gosta, avalie alguns filmes com nota 4 ou 5 no seu diário.</p>
+              <div className="text-center py-20 bg-slate-900 rounded-xl border border-slate-800 flex flex-col items-center">
+                 <Sparkles className="text-slate-600 mb-3" size={48} />
+                 <h3 className="text-xl font-bold text-white mb-2">Ainda precisamos conhecer você!</h3>
+                 <p className="text-slate-400 text-sm max-w-md">Dê notas 4 ou 5 estrelas para filmes no catálogo, ou use o botão circular do WatchBot no canto inferior direito para pedir sugestões agora.</p>
               </div>
             ) : (
               <div className="space-y-12">
                 {aiSections.map(sec => (
                   <section key={sec.id}>
                     <h2 className="text-xl md:text-2xl font-bold mb-1 text-white">{sec.template} <span className="text-rose-500">{sec.title}</span></h2>
-                    <p className="text-sm text-slate-500 mb-2">{sec.items.length} filmes parecidos com um dos seus favoritos (nota 5). Use as setas para ver mais.</p>
+                    <p className="text-sm text-slate-500 mb-2">{sec.items.length} filmes parecidos com um dos seus favoritos (nota 5).</p>
                     <MovieCarousel movies={sec.items} onClick={openModal} />
                   </section>
                 ))}
@@ -1294,6 +2454,238 @@ export default function App() {
                 )}
               </div>
             )}
+
+            {!isChatOpen && (
+              <button
+                type="button"
+                onClick={() => setIsChatOpen(true)}
+                aria-label="Abrir chat com WatchBot IA Local"
+                title="Conversar com WatchBot (IA Local)"
+                className="fixed bottom-5 right-5 sm:bottom-7 sm:right-7 z-40 w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-rose-600 hover:bg-rose-700 active:scale-95 text-white shadow-2xl shadow-rose-950/80 border-2 border-rose-400/40 flex items-center justify-center transition-all group"
+              >
+                <Bot size={28} className="group-hover:scale-110 transition-transform" />
+                <span className="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-emerald-400 border-2 border-slate-950" />
+              </button>
+            )}
+
+            {isChatOpen && (
+              <div className="fixed inset-2 sm:inset-auto sm:bottom-6 sm:right-6 sm:w-[440px] md:w-[480px] sm:h-[620px] sm:max-h-[85dvh] z-50 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden animate-in zoom-in-95">
+                <div className="bg-slate-950 border-b border-slate-800 px-4 py-3 flex items-center justify-between gap-2 shrink-0">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-full bg-rose-600/20 border border-rose-500/40 text-rose-500 flex items-center justify-center shrink-0">
+                      <Bot size={20} />
+                    </div>
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-bold text-white leading-tight truncate">WatchBot IA Local</h3>
+                      <p className="text-[11px] text-emerald-400 truncate">Naive Bayes + TF-IDF • Aprende com o uso</p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setChatTab(chatTab === 'chat' ? 'training' : 'chat')}
+                      className={`text-xs font-bold px-2.5 py-1.5 rounded-lg border transition-colors flex items-center gap-1.5 ${
+                        chatTab === 'training'
+                          ? 'bg-emerald-600 border-emerald-500 text-white'
+                          : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-300'
+                      }`}
+                      title="Inspecionar e treinar modelo local"
+                    >
+                      {chatTab === 'training' ? <><MessageSquare size={13} /> Chat</> : <><Brain size={13} /> Treinamento</>}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsChatOpen(false)}
+                      aria-label="Fechar chat"
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                    >
+                      <X size={18} />
+                    </button>
+                  </div>
+                </div>
+
+                {chatTab === 'chat' && (
+                  <>
+                    <div className="flex-1 p-3.5 sm:p-4 space-y-3.5 overflow-y-auto">
+                      {chatMessages.map(msg => (
+                        <div key={msg.id} className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                          <div className={`max-w-[92%] rounded-2xl p-3.5 ${msg.role === 'user' ? 'bg-rose-600 text-white rounded-br-sm' : 'bg-slate-950 border border-slate-800 text-slate-200 rounded-bl-sm'}`}>
+                            {msg.role === 'bot' && msg.intentBadge && (
+                              <span className="inline-block text-[10px] font-semibold text-rose-400 bg-rose-600/10 border border-rose-600/30 px-2 py-0.5 rounded-full mb-1.5">
+                                {msg.intentBadge}
+                              </span>
+                            )}
+                            <p className="text-xs sm:text-sm leading-relaxed whitespace-pre-line">
+                              <FormattedText text={msg.text} />
+                            </p>
+
+                            {msg.canTeachFallback && msg.sourcePrompt && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTrainPhrase(msg.sourcePrompt);
+                                  setTrainIntent(msg.suggestedIntent || 'sinopse');
+                                  setChatTab('training');
+                                }}
+                                className="mt-2.5 inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-lg transition-colors"
+                              >
+                                <Brain size={12} /> Ensinar essa pergunta ao WatchBot
+                              </button>
+                            )}
+
+                            {msg.movies && msg.movies.length > 0 && (
+                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-3 pt-2.5 border-t border-slate-800">
+                                {msg.movies.map(m => (
+                                  <div
+                                    key={m.id}
+                                    onClick={() => openModal(m.id, {
+                                      prompt: lastChatContext.prompt,
+                                      intent: lastChatContext.intent,
+                                      movieTitle: m.title
+                                    })}
+                                    className="group cursor-pointer bg-slate-900 border border-slate-800 hover:border-rose-600 rounded-xl overflow-hidden transition-all"
+                                  >
+                                    <div className="relative aspect-[2/3] bg-slate-800">
+                                      {m.poster_path ? (
+                                        <img src={`${IMG_URL}${m.poster_path}`} alt={m.title} className="w-full h-full object-cover group-hover:scale-105 transition-transform" />
+                                      ) : (
+                                        <div className="w-full h-full flex items-center justify-center text-slate-500"><Clapperboard size={18} /></div>
+                                      )}
+                                      {m.vote_average > 0 && (
+                                        <div className="absolute top-1 right-1 bg-slate-950/90 text-yellow-400 text-[10px] font-bold px-1.5 py-0.5 rounded flex items-center gap-0.5">
+                                          <Star size={9} className="fill-yellow-400" /> {Number(m.vote_average).toFixed(1)}
+                                        </div>
+                                      )}
+                                      {m.aiAffinity && (
+                                        <div className="absolute bottom-1 left-1 bg-emerald-600/95 text-white text-[9px] font-bold px-1.5 py-0.5 rounded">
+                                          {m.aiAffinity}% match
+                                        </div>
+                                      )}
+                                    </div>
+                                    <div className="p-1.5">
+                                      <p className="text-[11px] font-bold text-white line-clamp-1 group-hover:text-rose-400">{m.title}</p>
+                                      {m.roomName && <p className="text-[10px] text-rose-400 truncate">Sala: {m.roomName}</p>}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+
+                      {chatThinking && (
+                        <div className="flex items-start">
+                          <div className="bg-slate-950 border border-slate-800 text-slate-400 rounded-2xl px-3.5 py-2.5 text-xs flex items-center gap-2">
+                            <Sparkles size={14} className="animate-spin text-rose-500" /> Classificando intenção localmente...
+                          </div>
+                        </div>
+                      )}
+                      <div ref={chatEndRef} />
+                    </div>
+
+                    <ChatSuggestionsBar suggestions={CHAT_SUGGESTIONS} onSelect={handleSendChat} />
+
+                    <form
+                      onSubmit={(e) => { e.preventDefault(); handleSendChat(); }}
+                      className="p-3 bg-slate-950 border-t border-slate-800 flex gap-2 shrink-0"
+                    >
+                      <input
+                        type="text"
+                        value={chatInput}
+                        onChange={(e) => setChatInput(e.target.value)}
+                        placeholder="Pergunte sobre filmes, notas, sinopse..."
+                        className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-base sm:text-sm text-white focus:outline-none focus:border-rose-600"
+                      />
+                      <button
+                        type="submit"
+                        disabled={chatThinking || !chatInput.trim()}
+                        aria-label="Enviar mensagem"
+                        className="bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold px-4 py-2.5 rounded-xl transition-colors flex items-center justify-center shrink-0"
+                      >
+                        <Send size={16} />
+                      </button>
+                    </form>
+                  </>
+                )}
+
+                {chatTab === 'training' && (
+                  <div className="flex-1 p-4 overflow-y-auto space-y-4">
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <span className="text-lg font-black text-emerald-400 block">{modelStats.vocabSize}</span>
+                        <span className="text-[10px] text-slate-400 uppercase">Palavras</span>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <span className="text-lg font-black text-rose-500 block">{modelStats.totalSamples}</span>
+                        <span className="text-[10px] text-slate-400 uppercase">Frases</span>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <span className="text-lg font-black text-sky-400 block">{modelStats.implicitCount || 0}</span>
+                        <span className="text-[10px] text-slate-400 uppercase">Uso Real</span>
+                      </div>
+                    </div>
+
+                    <form onSubmit={handleTrainLive} className="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-bold text-white uppercase tracking-wider flex items-center gap-1.5">
+                          <Brain size={14} className="text-emerald-400" /> Treinar Nova Frase ao Vivo
+                        </h4>
+                        {(modelStats.customCount > 0 || modelStats.implicitCount > 0) && (
+                          <button type="button" onClick={handleResetTraining} className="text-[11px] text-slate-400 hover:text-rose-400 underline">
+                            Resetar ({modelStats.customCount + (modelStats.implicitCount || 0)})
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="text"
+                        value={trainPhrase}
+                        onChange={(e) => setTrainPhrase(e.target.value)}
+                        placeholder="Ex: quero ver algo assustador hoje"
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-base sm:text-xs text-white focus:outline-none focus:border-emerald-500"
+                      />
+                      <select
+                        value={trainIntent}
+                        onChange={(e) => setTrainIntent(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-500"
+                      >
+                        {Object.entries(INTENT_LABELS).map(([key, label]) => (
+                          <option key={key} value={key}>{label}</option>
+                        ))}
+                      </select>
+                      <button
+                        type="submit"
+                        className="w-full bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold py-2.5 rounded-lg transition-colors"
+                      >
+                        Treinar Modelo Local Agora
+                      </button>
+                    </form>
+
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">
+                        Classes Treinadas (Naive Bayes Multinomial)
+                      </h4>
+                      <div className="space-y-2">
+                        {modelStats.intents.map(item => (
+                          <div key={item.key} className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <span className="text-xs font-bold text-rose-400 truncate">{item.label}</span>
+                              <span className="text-[10px] bg-slate-900 border border-slate-700 text-slate-300 px-2 py-0.5 rounded-full shrink-0">
+                                {item.sampleCount} amostras
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-400 italic line-clamp-2">
+                              Ex: "{item.examples.join('" • "')}"
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1302,7 +2694,7 @@ export default function App() {
             {!selectedRoom ? (
                <>
                 <h1 className="text-3xl font-bold mb-2 flex items-center gap-3 text-white"><Users className="text-rose-600" /> Salas de Filmes</h1>
-                <p className="text-slate-400 mb-8">Crie um diário compartilhado com seu parceiro(a) ou amigos para avaliarem filmes juntos.</p>
+                <p className="text-slate-400 mb-8">Crie um diário compartilhado com seu parceiro(a) ou amigos para avaliarem filmes juntos e darem Match na próxima sessão.</p>
                 <div className="flex flex-col md:flex-row gap-8 mb-8">
                   <div className="flex-1 bg-slate-900 p-8 rounded-2xl border border-slate-800 text-center">
                     <div className="w-16 h-16 bg-rose-600/20 text-rose-600 rounded-full flex items-center justify-center text-2xl mx-auto mb-4 font-bold">+</div>
@@ -1324,7 +2716,7 @@ export default function App() {
                     <div key={room.id} onClick={() => openRoom(room)} className="group flex flex-col sm:flex-row justify-between sm:items-center bg-slate-900 p-4 rounded-xl border border-slate-800 gap-4 cursor-pointer hover:border-rose-600 transition-all duration-300">
                       <div>
                          <h3 className="font-bold text-lg text-white group-hover:text-rose-500 transition-colors duration-300">{room.name}</h3>
-                         <div className="flex items-center gap-3 mt-1 text-xs text-slate-500">
+                         <div className="flex flex-wrap items-center gap-3 mt-1 text-xs text-slate-500">
                            <span className="flex items-center gap-1"><Key size={12}/> {room.room_code || 'Antiga'}</span>
                            {room.created_at && (
                              <span className="flex items-center gap-1 border-l border-slate-700 pl-3"><Calendar size={12}/> Criada em {formatCreatedAt(room.created_at)}</span>
@@ -1351,13 +2743,13 @@ export default function App() {
                 </div>
                </>
             ) : (
-              <div className="bg-slate-900 p-6 sm:p-8 rounded-2xl border border-slate-800 relative shadow-2xl">
-                <button onClick={() => setSelectedRoom(null)} className="absolute top-6 right-6 text-slate-400 hover:text-white bg-slate-800 px-3 py-1 rounded-full text-sm flex items-center gap-1"><X size={14}/> Fechar Sala</button>
+              <div className="bg-slate-900 p-5 sm:p-8 rounded-2xl border border-slate-800 relative shadow-2xl">
+                <button onClick={() => setSelectedRoom(null)} className="sm:absolute sm:top-6 sm:right-6 mb-4 sm:mb-0 text-slate-400 hover:text-white bg-slate-800 px-3 py-1.5 rounded-full text-xs sm:text-sm inline-flex items-center gap-1"><X size={14}/> Fechar Sala</button>
                 <h2 className="text-2xl sm:text-3xl font-bold mb-2 text-rose-500 flex items-center gap-2"><Users size={24}/> {selectedRoom.name}</h2>
                 {selectedRoom.created_at && (
-                  <p className="text-slate-400 text-sm flex items-center gap-2 mb-4"><Calendar size={14}/> Sala criada em {formatCreatedAt(selectedRoom.created_at)}</p>
+                  <p className="text-slate-400 text-xs sm:text-sm flex items-center gap-2 mb-4"><Calendar size={14}/> Sala criada em {formatCreatedAt(selectedRoom.created_at)}</p>
                 )}
-                <div className="flex flex-col md:flex-row md:items-center gap-4 text-sm mb-8">
+                <div className="flex flex-col md:flex-row md:items-center gap-4 text-sm mb-6">
                   <p className="text-slate-400 flex items-center gap-2"><Key size={14}/> Código: <span className="text-white font-mono bg-slate-950 border border-slate-800 px-2 py-1 rounded tracking-widest">{selectedRoom.room_code || 'SEM CÓDIGO'}</span></p>
                   
                   {roomMembersData.length > 0 && (
@@ -1371,13 +2763,249 @@ export default function App() {
                     </div>
                   )}
                 </div>
+
+                {(roomAnalytics.topGenres.length > 0 || roomAnalytics.affinityPct !== null) && (
+                  <div className="mb-8 bg-slate-950 p-4 sm:p-6 rounded-xl border border-slate-800 grid grid-cols-1 md:grid-cols-3 gap-5 md:gap-6 items-stretch">
+                    <div className="md:col-span-2 flex flex-col justify-center">
+                      <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-3.5 flex items-center gap-2">
+                        <BarChart3 size={14} className="text-rose-500" /> Gêneros mais assistidos na sala
+                      </h4>
+                      <div className="space-y-3">
+                        {roomAnalytics.topGenres.map(g => (
+                          <div key={g.name} title={g.tooltip || undefined}>
+                            <div className="flex justify-between items-baseline gap-2 text-xs mb-1">
+                              <span className={`font-semibold truncate ${g.isOther ? 'text-slate-300' : 'text-slate-200'}`}>
+                                {g.name}
+                                {g.isOther && g.extraCount > 0 && (
+                                  <span className="text-[11px] font-normal text-slate-500 ml-1.5">
+                                    ({g.extraCount} {g.extraCount === 1 ? 'gênero' : 'gêneros'})
+                                  </span>
+                                )}
+                              </span>
+                              <span className="text-slate-400 shrink-0 tabular-nums">
+                                {g.isOther
+                                  ? `${g.count} ${g.count === 1 ? 'filme' : 'filmes'} (${g.pct}%)`
+                                  : `${g.count} ${g.count === 1 ? 'filme' : 'filmes'} (${g.pct}%)`}
+                              </span>
+                            </div>
+                            <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-800">
+                              <div
+                                className={`h-full rounded-full transition-all duration-500 ${
+                                  g.isOther
+                                    ? 'bg-gradient-to-r from-slate-600 to-slate-400'
+                                    : 'bg-gradient-to-r from-rose-600 to-rose-400'
+                                }`}
+                                style={{ width: `${Math.min(Math.max(g.pct, 0), 100)}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 sm:p-6 text-center flex flex-col items-center justify-center h-full">
+                      <span className="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">Sintonia de Notas</span>
+                      {roomAnalytics.affinityPct !== null ? (
+                        <>
+                          <div className="text-4xl sm:text-5xl font-black text-emerald-400 leading-none tracking-tight tabular-nums my-1">
+                            {roomAnalytics.affinityPct}%
+                          </div>
+                          <div className="w-full max-w-[180px] h-2 bg-slate-950 rounded-full overflow-hidden border border-slate-800 my-3">
+                            <div
+                              className="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 rounded-full transition-all duration-500"
+                              style={{ width: `${Math.min(Math.max(roomAnalytics.affinityPct, 0), 100)}%` }}
+                            />
+                          </div>
+                          <p className="text-xs text-slate-400 leading-relaxed max-w-[200px]">
+                            Baseado em {roomAnalytics.sharedCount} {roomAnalytics.sharedCount === 1 ? 'filme avaliado' : 'filmes avaliados'} juntos
+                          </p>
+                        </>
+                      ) : (
+                        <p className="text-xs text-slate-500 mt-2 leading-relaxed max-w-[200px]">
+                          Avaliem o mesmo filme para calcular a sintonia da sala!
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="mb-8 bg-slate-950 p-4 sm:p-5 rounded-xl border border-slate-800 border-l-4 border-l-emerald-500">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <Heart size={18} className="text-rose-500 fill-rose-500" /> Match da Sala & Próxima Sessão
+                      </h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        Cruza automaticamente a lista "Para ver depois" dos membros e permite indicar ou aprovar filmes para assistir juntos.
+                      </p>
+                    </div>
+                    {sessionCandidates.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const pool = sessionCandidates.filter(c => c.voters.length >= 2);
+                          const list = pool.length > 0 ? pool : sessionCandidates;
+                          const pick = list[Math.floor(Math.random() * list.length)];
+                          setDrawnMatchMovie(pick);
+                          showToast(`Sorteado para a sessão: ${pick.title}!`);
+                        }}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold px-3.5 py-2 rounded-lg transition-colors flex items-center gap-1.5 self-start sm:self-auto"
+                      >
+                        <Shuffle size={14} /> Sortear Match
+                      </button>
+                    )}
+                  </div>
+
+                  {drawnMatchMovie && (
+                    <div className="mb-4 p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        {drawnMatchMovie.poster_path && <img src={`${IMG_URL}${drawnMatchMovie.poster_path}`} className="w-10 h-14 object-cover rounded shrink-0" />}
+                        <div>
+                          <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 block">Escolhido no Sorteio</span>
+                          <p className="font-bold text-white text-sm">{drawnMatchMovie.title}</p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openModal(drawnMatchMovie.tmdb_id)}
+                        className="bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold px-3 py-2 rounded-lg self-start sm:self-auto"
+                      >
+                        Já assistimos / Avaliar
+                      </button>
+                    </div>
+                  )}
+
+                  {watchlistMatches.length > 0 && (
+                    <div className="mb-5">
+                      <span className="text-xs font-bold text-emerald-400 uppercase tracking-wider block mb-2.5">
+                        🔥 Deu Match nas Listas ({watchlistMatches.length})
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {watchlistMatches.map(m => (
+                          <div key={m.tmdb_id} className="bg-slate-900 border border-emerald-500/30 rounded-xl p-3 flex items-center gap-3">
+                            {m.poster_path && (
+                              <img
+                                src={`${IMG_URL}${m.poster_path}`}
+                                onClick={() => openModal(m.tmdb_id)}
+                                className="w-12 h-16 object-cover rounded cursor-pointer shrink-0"
+                              />
+                            )}
+                            <div className="flex-1 min-w-0">
+                              <h4 onClick={() => openModal(m.tmdb_id)} className="font-bold text-sm text-white truncate cursor-pointer hover:text-rose-400">{m.title}</h4>
+                              <p className="text-[11px] text-emerald-400 font-semibold mt-0.5">
+                                {m.count}/{totalRoomMembers} membros ({m.names.join(' & ')})
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => openModal(m.tmdb_id)}
+                                className="mt-2 bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-[11px] font-bold px-2.5 py-1 rounded transition-colors"
+                              >
+                                Avaliar juntos
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="relative mb-4">
+                    <input
+                      type="text"
+                      value={sessionNominateSearch}
+                      onChange={(e) => setSessionNominateSearch(e.target.value)}
+                      placeholder="Indicar um filme para a próxima sessão da sala..."
+                      className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-2.5 text-base sm:text-sm text-white focus:outline-none focus:border-emerald-500"
+                    />
+                    {sessionNominateSuggestions.length > 0 && (
+                      <div className="absolute top-full left-0 right-0 mt-1.5 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl z-40 max-h-72 overflow-y-auto">
+                        {sessionNominateSuggestions.map(m => (
+                          <div
+                            key={m.id}
+                            onClick={() => toggleSessionVote(m)}
+                            className="flex items-center justify-between gap-3 p-3 hover:bg-slate-700 cursor-pointer border-b border-slate-700/50 last:border-0"
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              {m.poster_path && <img src={`${IMG_URL}${m.poster_path}`} className="w-9 h-12 object-cover rounded shrink-0" />}
+                              <div className="min-w-0">
+                                <p className="text-sm font-bold text-white truncate">{m.title}</p>
+                                <p className="text-xs text-slate-400">{m.release_date?.split('-')[0] || 'N/A'}</p>
+                              </div>
+                            </div>
+                            <span className="text-xs font-bold text-emerald-400 bg-emerald-500/10 border border-emerald-500/30 px-2.5 py-1 rounded-lg shrink-0">
+                              + Indicar
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {sessionCandidates.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-3 bg-slate-900/60 rounded-lg border border-slate-800/80">
+                      Nenhum filme indicado para a próxima sessão ainda. Pesquise acima para sugerir o primeiro!
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                      {sessionCandidates.map(cand => {
+                        const iVoted = cand.voters.some(v => v.user_id === session.user.id);
+                        const isMatch = cand.voters.length >= 2;
+                        return (
+                          <div key={cand.tmdb_id} className={`bg-slate-900 border rounded-xl p-3 flex items-center gap-3 relative ${isMatch ? 'border-emerald-500/50' : 'border-slate-800'}`}>
+                            {cand.poster_path && (
+                              <img
+                                src={`${IMG_URL}${cand.poster_path}`}
+                                onClick={() => openModal(cand.tmdb_id)}
+                                className="w-12 h-16 object-cover rounded cursor-pointer shrink-0"
+                              />
+                            )}
+                            <div className="flex-1 min-w-0 pr-5">
+                              <div className="flex items-center gap-1.5">
+                                <h4 onClick={() => openModal(cand.tmdb_id)} className="font-bold text-sm text-white truncate cursor-pointer hover:text-rose-400">{cand.title}</h4>
+                              </div>
+                              <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                                {isMatch ? `🔥 Match (${cand.voters.length}/${totalRoomMembers}): ` : 'Indicado por: '}
+                                <span className={isMatch ? 'text-emerald-400 font-semibold' : 'text-slate-300'}>
+                                  {cand.voters.map(v => v.name).join(', ')}
+                                </span>
+                              </p>
+                              <div className="flex flex-wrap items-center gap-2 mt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSessionVote(cand)}
+                                  className={`text-[11px] font-bold px-2.5 py-1 rounded flex items-center gap-1 transition-colors ${iVoted ? 'bg-emerald-600 text-white' : 'bg-slate-800 hover:bg-emerald-600 text-slate-200 hover:text-white'}`}
+                                >
+                                  <ThumbsUp size={11} /> {iVoted ? 'Topado!' : 'Topo assistir!'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openModal(cand.tmdb_id)}
+                                  className="text-[11px] font-bold px-2 py-1 rounded bg-slate-800 hover:bg-rose-600 text-slate-300 hover:text-white transition-colors"
+                                >
+                                  Avaliar
+                                </button>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => removeSessionCandidate(cand.tmdb_id)}
+                              title="Remover indicação"
+                              className="absolute top-2.5 right-2.5 text-slate-500 hover:text-rose-500 p-1"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
                 
                 <div className="relative mb-6 bg-slate-950 p-4 rounded-xl border border-slate-800 border-l-4 border-l-rose-600">
-                  <span className="text-xs font-bold text-rose-500 mb-2 block uppercase tracking-wider">Adicionar Novo Filme</span>
-                  <input type="text" value={roomMovieSearch} onChange={(e) => setRoomMovieSearch(e.target.value)} placeholder="Pesquise o filme que você deseja adicionar na sala compartilhada..." className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-rose-600" />
+                  <span className="text-xs font-bold text-rose-500 mb-2 block uppercase tracking-wider">Avaliar Filme Já Assistido</span>
+                  <input type="text" value={roomMovieSearch} onChange={(e) => setRoomMovieSearch(e.target.value)} placeholder="Pesquise o filme que vocês já assistiram para dar nota..." className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-3 text-base sm:text-sm text-white focus:outline-none focus:border-rose-600" />
                   
                   {roomMovieSuggestions.length > 0 && (
-                     <div className="absolute top-full left-0 right-0 mt-2 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl z-50 overflow-hidden">
+                     <div className="absolute top-full left-0 right-0 mt-2 bg-slate-800 border border-slate-700 rounded-xl shadow-2xl z-50 max-h-96 overflow-y-auto">
                         {roomMovieSuggestions.map(movie => (
                            <div key={movie.id} onClick={() => openModal(movie.id)} className="flex items-start gap-4 p-4 hover:bg-slate-700 cursor-pointer transition-colors border-b border-slate-700/50 last:border-0">
                               {movie.poster_path ? <img src={`${IMG_URL}${movie.poster_path}`} className="w-12 h-16 object-cover rounded shadow" /> : <div className="w-12 h-16 bg-slate-900 rounded flex items-center justify-center"><Clapperboard size={16}/></div>}
@@ -1388,7 +3016,7 @@ export default function App() {
                                       <p><span className="font-semibold text-slate-300">Dir:</span> {movie.credits.crew.find(c => c.job === 'Director')?.name || 'N/A'}</p>
                                       <p className="line-clamp-1"><span className="font-semibold text-slate-300">Com:</span> {movie.credits.cast.slice(0, 3).map(a => a.name).join(', ')}</p>
                                       <p className="text-rose-400/80 mt-1">
-                                        {movie.genres?.map(g => g.name).join(' • ')} 
+                                        {movie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(' • ')} 
                                         {movie.origin_country?.[0] ? ` • ${countryName(movie.origin_country[0])}` : ''}
                                       </p>
                                    </div>
@@ -1413,28 +3041,22 @@ export default function App() {
                    </div>
                 </div>
 
-                <div className="flex gap-2 overflow-x-auto pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  <button 
-                    onClick={() => setRoomGenreFilter('')} 
-                    className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${roomGenreFilter === '' ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/20' : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
-                  >
-                    Todos os Gêneros
-                  </button>
-                  {GENRES.filter(g => g.id !== '').map(g => (
-                    <button 
-                      key={g.id} 
-                      onClick={() => setRoomGenreFilter(g.name)} 
-                      className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${roomGenreFilter === g.name ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/20' : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
-                    >
-                      {g.name}
-                    </button>
-                  ))}
-                </div>
+                <GenreFilterBar
+                  items={[
+                    { id: '', name: 'Todos os Gêneros', matchValue: '' },
+                    ...GENRES.filter(g => g.id !== '').map(g => ({ ...g, matchValue: g.name }))
+                  ]}
+                  selectedValue={roomGenreFilter}
+                  onSelect={(g) => setRoomGenreFilter(g.matchValue)}
+                  inactiveBg="bg-slate-950"
+                  fadeFrom="from-slate-900"
+                  className="mb-2"
+                />
                 
                 <div className="flex gap-2 overflow-x-auto pb-6 mb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   <button 
                     onClick={() => setRoomRatingFilter(0)} 
-                    className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${roomRatingFilter === 0 ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
+                    className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${roomRatingFilter === 0 ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
                   >
                     Todas as Notas
                   </button>
@@ -1442,7 +3064,7 @@ export default function App() {
                     <button 
                       key={star} 
                       onClick={() => setRoomRatingFilter(star)} 
-                      className={`whitespace-nowrap flex items-center gap-1 px-4 py-2 rounded-full text-sm font-medium transition-all ${roomRatingFilter === star ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
+                      className={`shrink-0 whitespace-nowrap flex items-center gap-1 px-4 py-2 rounded-full text-sm font-medium transition-all ${roomRatingFilter === star ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-950 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
                     >
                       {star} <Star size={14} className={roomRatingFilter === star ? 'fill-slate-950' : 'fill-slate-400'} />
                     </button>
@@ -1540,17 +3162,17 @@ export default function App() {
                <div className="text-center py-10 text-slate-400">Carregando dados de {publicProfile.name}...</div>
             ) : (
               <div className="w-full">
-                <div className="flex gap-6 mb-6 border-b border-slate-800">
+                <div className="flex gap-6 mb-6 border-b border-slate-800 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   <button 
                     onClick={() => setPublicProfileTab('diary')} 
-                    className={`pb-4 font-bold text-lg transition-colors relative flex items-center gap-2 ${publicProfileTab === 'diary' ? 'text-rose-500' : 'text-slate-400 hover:text-slate-200'}`}
+                    className={`whitespace-nowrap pb-4 font-bold text-lg transition-colors relative flex items-center gap-2 ${publicProfileTab === 'diary' ? 'text-rose-500' : 'text-slate-400 hover:text-slate-200'}`}
                   >
                     <Clapperboard size={20}/> Filmes Assistidos <span className="bg-slate-800 text-xs px-2 py-0.5 rounded-full text-slate-300 ml-1">{publicProfile.diary.length}</span>
                     {publicProfileTab === 'diary' && <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-rose-500 shadow-[0_-2px_10px_rgba(225,29,72,0.5)]"></div>}
                   </button>
                   <button 
                     onClick={() => setPublicProfileTab('watchlist')} 
-                    className={`pb-4 font-bold text-lg transition-colors relative flex items-center gap-2 ${publicProfileTab === 'watchlist' ? 'text-rose-500' : 'text-slate-400 hover:text-slate-200'}`}
+                    className={`whitespace-nowrap pb-4 font-bold text-lg transition-colors relative flex items-center gap-2 ${publicProfileTab === 'watchlist' ? 'text-rose-500' : 'text-slate-400 hover:text-slate-200'}`}
                   >
                     <Bookmark size={20}/> Para ver depois <span className="bg-slate-800 text-xs px-2 py-0.5 rounded-full text-slate-300 ml-1">{publicProfile.watchlist.length}</span>
                     {publicProfileTab === 'watchlist' && <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-rose-500 shadow-[0_-2px_10px_rgba(225,29,72,0.5)]"></div>}
@@ -1695,28 +3317,22 @@ export default function App() {
                {profileTab === 'diary' && (
                  <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
                    
-                   <div className="flex gap-2 overflow-x-auto pb-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                     <button 
-                       onClick={() => setProfileGenreFilter('')} 
-                       className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${profileGenreFilter === '' ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/20' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
-                     >
-                       Todos os Gêneros
-                     </button>
-                     {GENRES.filter(g => g.id !== '').map(g => (
-                       <button 
-                         key={g.id} 
-                         onClick={() => setProfileGenreFilter(g.name)} 
-                         className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${profileGenreFilter === g.name ? 'bg-rose-600 text-white shadow-lg shadow-rose-900/20' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
-                       >
-                         {g.name}
-                       </button>
-                     ))}
-                   </div>
+                   <GenreFilterBar
+                     items={[
+                       { id: '', name: 'Todos os Gêneros', matchValue: '' },
+                       ...GENRES.filter(g => g.id !== '').map(g => ({ ...g, matchValue: g.name }))
+                     ]}
+                     selectedValue={profileGenreFilter}
+                     onSelect={(g) => setProfileGenreFilter(g.matchValue)}
+                     inactiveBg="bg-slate-900"
+                     fadeFrom="from-slate-950"
+                     className="mb-2"
+                   />
                    
                    <div className="flex gap-2 overflow-x-auto pb-6 mb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                      <button 
                        onClick={() => setProfileRatingFilter(0)} 
-                       className={`whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${profileRatingFilter === 0 ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
+                       className={`shrink-0 whitespace-nowrap px-4 py-2 rounded-full text-sm font-medium transition-all ${profileRatingFilter === 0 ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
                      >
                        Todas as Notas
                      </button>
@@ -1724,7 +3340,7 @@ export default function App() {
                        <button 
                          key={star} 
                          onClick={() => setProfileRatingFilter(star)} 
-                         className={`whitespace-nowrap flex items-center gap-1 px-4 py-2 rounded-full text-sm font-medium transition-all ${profileRatingFilter === star ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
+                         className={`shrink-0 whitespace-nowrap flex items-center gap-1 px-4 py-2 rounded-full text-sm font-medium transition-all ${profileRatingFilter === star ? 'bg-yellow-500 text-slate-950 shadow-lg shadow-yellow-500/20 font-bold' : 'bg-slate-900 text-slate-300 hover:bg-slate-800 border border-slate-800'}`}
                        >
                          {star} <Star size={14} className={profileRatingFilter === star ? 'fill-slate-950' : 'fill-slate-400'} />
                        </button>
@@ -1739,7 +3355,6 @@ export default function App() {
                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 md:gap-6">
                        {finalDiary.map(entry => (
                          <div key={entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
-                           {/* AQUI ESTÁ O AJUSTE EXATO IGUAL ÀS SALAS */}
                            <div className="w-full sm:w-40 md:w-48 shrink-0 relative aspect-[2/3]">
                               {entry.poster_path && <img src={`${IMG_URL}${entry.poster_path}`} className="w-full h-full object-cover border-b sm:border-b-0 sm:border-r border-slate-800" />}
                               <div className="absolute top-2 left-2 bg-rose-600 text-white text-xs font-bold px-2 py-1 rounded shadow flex items-center gap-1 z-10">
@@ -1794,20 +3409,20 @@ export default function App() {
       </main>
 
       {isModalOpen && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-2 md:p-4 overflow-y-auto">
-          <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl h-[95vh] md:h-[90vh] rounded-2xl overflow-hidden relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[60] flex items-center justify-center p-3 md:p-4 overflow-y-auto">
+          <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl max-h-[90dvh] md:h-[90vh] md:max-h-[90vh] rounded-2xl overflow-y-auto md:overflow-hidden relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
             <button onClick={() => setIsModalOpen(false)} className="absolute top-4 right-4 bg-black/60 hover:bg-rose-600 text-white p-2 rounded-full transition z-20"><X size={20} /></button>
             {!selectedMovie ? <div className="p-12 w-full text-center text-slate-400 flex items-center justify-center">Carregando detalhes...</div> : (
               <>
-                <div className="w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-r border-slate-800 overflow-y-auto shrink-0">
+                <div className="order-2 md:order-1 w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-t md:border-t-0 md:border-r border-slate-800 overflow-y-auto shrink-0">
                   <img src={`${IMG_URL}${selectedMovie.poster_path}`} className="w-32 md:w-full rounded-lg shadow-lg mb-6 object-cover hidden md:block" />
                   
-                  <button onClick={toggleWatchlist} className={`mb-6 w-full font-medium py-3 px-4 rounded-xl transition-all flex items-center justify-center gap-2 shadow-sm border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
+                  <button onClick={toggleWatchlist} className={`hidden md:flex mb-6 w-full font-medium py-3 px-4 rounded-xl transition-all items-center justify-center gap-2 shadow-sm border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
                     <Bookmark size={18} className={watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? "fill-rose-500" : ""} /> 
                     {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista Pessoal' : 'Salvar na Lista'}
                   </button>
                   
-                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800">
+                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 overflow-hidden shrink-0">
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3 text-center border-b border-slate-700 pb-2">{currentView === 'rooms' ? 'Sua Avaliação na Sala' : 'Registrar no Diário'}</h3>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1 text-center">Sua Nota</label>
@@ -1817,29 +3432,90 @@ export default function App() {
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Data que assistiu</label>
-                      <input type="date" value={dateWatched} onChange={(e) => setDateWatched(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600" />
+                      <input
+                        type="date"
+                        value={dateWatched}
+                        onChange={(e) => setDateWatched(e.target.value)}
+                        onClick={(e) => {
+                          try {
+                            e.currentTarget.showPicker?.();
+                          } catch {}
+                        }}
+                        style={{ colorScheme: 'dark' }}
+                        className="w-full max-w-full min-w-0 box-border cursor-pointer bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600"
+                      />
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Onde assistiu?</label>
-                      <select value={platform} onChange={(e) => setPlatform(e.target.value)} className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600">
+                      <select value={platform} onChange={(e) => setPlatform(e.target.value)} className="w-full box-border bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600">
                         <option value="">Selecione...</option><option value="Cinema">Cinema</option><option value="Netflix">Netflix</option><option value="Prime Video">Prime Video</option><option value="Max">Max</option><option value="Disney+">Disney+</option><option value="Mídia Física">Mídia Física / Outro</option>
                       </select>
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Sua resenha (Opcional)</label>
-                      <textarea value={review} onChange={(e) => setReview(e.target.value)} placeholder="O que achou do filme?" className="w-full bg-slate-950 border border-slate-700 rounded-lg p-3 text-white text-sm focus:outline-none focus:border-rose-600 resize-none h-20" />
+                      <textarea value={review} onChange={(e) => setReview(e.target.value)} placeholder="O que achou do filme?" className="w-full box-border bg-slate-950 border border-slate-700 rounded-lg p-3 text-white text-sm focus:outline-none focus:border-rose-600 resize-none h-20" />
                     </div>
                     <button onClick={saveToDiary} className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-2.5 rounded-lg text-sm transition">Salvar Avaliação</button>
                   </div>
                 </div>
-                <div className="w-full md:w-2/3 lg:w-3/4 p-6 overflow-y-auto flex flex-col gap-6">
+                <div className="order-1 md:order-2 w-full md:w-2/3 lg:w-3/4 p-5 md:p-6 md:overflow-y-auto flex flex-col gap-6">
                   <div>
-                    <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
-                    <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
-                      <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span><span>•</span>
-                      <span className="bg-slate-800 px-3 py-1 rounded-full border border-slate-700">{selectedMovie.genres?.map(g => g.name).join(', ')}</span>
-                      <div className="flex items-center gap-1 ml-auto bg-yellow-500/10 text-yellow-500 px-3 py-1 rounded-full border border-yellow-500/20">
-                        <Star size={12} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span> TMDB
+                    <div className="flex gap-4 items-stretch md:hidden mb-5">
+                      {selectedMovie.poster_path && (
+                        <div className="w-28 shrink-0 rounded-lg overflow-hidden shadow-lg border border-slate-800 bg-slate-950">
+                          <img
+                            src={`${IMG_URL}${selectedMovie.poster_path}`}
+                            alt={selectedMovie.title}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      )}
+                      <div className="flex-1 min-w-0 flex flex-col justify-between">
+                        <div>
+                          <h2 className="text-xl font-extrabold text-white leading-tight mb-1.5 pr-10 line-clamp-3">
+                            {selectedMovie.title}
+                          </h2>
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 mb-2">
+                            <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
+                            {formatRuntime(selectedMovie.runtime) && (
+                              <>
+                                <span>•</span>
+                                <span className="font-bold">{formatRuntime(selectedMovie.runtime)}</span>
+                              </>
+                            )}
+                            <div className="flex items-center gap-1 bg-yellow-500/10 text-yellow-500 px-2 py-0.5 rounded-md border border-yellow-500/20">
+                              <Star size={11} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span>
+                            </div>
+                          </div>
+                          <p className="text-xs text-rose-400 font-medium mb-3 leading-snug line-clamp-2">
+                            {selectedMovie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ')}
+                          </p>
+                        </div>
+                        <button
+                          onClick={toggleWatchlist}
+                          className={`w-full font-medium py-2 px-3 rounded-lg text-xs transition-all flex items-center justify-center gap-1.5 border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}
+                        >
+                          <Bookmark size={14} className={watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? "fill-rose-500" : ""} />
+                          {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista' : '+ Minha Lista'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="hidden md:block">
+                      <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
+                      <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
+                        <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
+                        {formatRuntime(selectedMovie.runtime) && (
+                          <>
+                            <span>•</span>
+                            <span className="font-bold">{formatRuntime(selectedMovie.runtime)}</span>
+                          </>
+                        )}
+                        <span>•</span>
+                        <span className="bg-slate-800 px-3 py-1 rounded-full border border-slate-700">{selectedMovie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ')}</span>
+                        <div className="flex items-center gap-1 ml-auto bg-yellow-500/10 text-yellow-500 px-3 py-1 rounded-full border border-yellow-500/20">
+                          <Star size={12} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span> TMDB
+                        </div>
                       </div>
                     </div>
 
