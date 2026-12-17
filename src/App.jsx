@@ -863,12 +863,15 @@ export default function App() {
   const [selectedRoom, setSelectedRoom] = useState(null);
   const [roomMovies, setRoomMovies] = useState([]);
   const [roomMembersData, setRoomMembersData] = useState([]);
+<<<<<<< HEAD
   const [roomMemberWatchlists, setRoomMemberWatchlists] = useState([]);
   const [roomSessionVotes, setRoomSessionVotes] = useState([]);
   const [sessionNominateSearch, setSessionNominateSearch] = useState('');
   const [sessionNominateSuggestions, setSessionNominateSuggestions] = useState([]);
   const [drawnMatchMovie, setDrawnMatchMovie] = useState(null);
 
+=======
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
   const [newRoomName, setNewRoomName] = useState('');
   const [joinRoomCode, setJoinRoomCode] = useState('');
   const [roomMovieSearch, setRoomMovieSearch] = useState(''); 
@@ -891,7 +894,11 @@ export default function App() {
   const [roomGenreFilter, setRoomGenreFilter] = useState('');
   const [roomRatingFilter, setRoomRatingFilter] = useState(0);
 
+<<<<<<< HEAD
   const currentRoomRef = useRef(null);
+=======
+  const currentRoomId = useRef(null);
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
   useEffect(() => {
     currentRoomRef.current = selectedRoom;
   }, [selectedRoom]);
@@ -908,6 +915,7 @@ export default function App() {
     return () => subscription.unsubscribe();
   }, []);
 
+<<<<<<< HEAD
   const syncCloudTraining = async () => {
     if (!supabase) return;
     const { data, error } = await supabase
@@ -946,6 +954,8 @@ export default function App() {
     };
   }, [session]);
 
+=======
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
   useEffect(() => {
     if (!session || !supabase) return;
 
@@ -1045,7 +1055,11 @@ export default function App() {
         const isFilterOnlySearch = (providerId || genreId || countryCode || year) && cleanFilterQuery.length === 0;
 
         if (isFilterOnlySearch) {
+<<<<<<< HEAD
           let url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&region=BR&sort_by=popularity.desc`;
+=======
+          let url = `${BASE_URL}/discover/movie?api_key=${TMDB_API_KEY}&language=pt-BR&sort_by=popularity.desc`;
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
           if (year) url += `&primary_release_year=${year}`;
           if (providerId) url += `&with_watch_providers=${providerId}&watch_region=BR`;
           if (genreId) url += `&with_genres=${genreId}`;
@@ -3409,12 +3423,20 @@ export default function App() {
       </main>
 
       {isModalOpen && (
+<<<<<<< HEAD
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-[60] flex items-center justify-center p-3 md:p-4 overflow-y-auto">
+=======
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-3 md:p-4 overflow-y-auto">
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
           <div className="bg-slate-900 border border-slate-800 w-full max-w-6xl max-h-[90dvh] md:h-[90vh] md:max-h-[90vh] rounded-2xl overflow-y-auto md:overflow-hidden relative shadow-2xl animate-in zoom-in-95 flex flex-col md:flex-row">
             <button onClick={() => setIsModalOpen(false)} className="absolute top-4 right-4 bg-black/60 hover:bg-rose-600 text-white p-2 rounded-full transition z-20"><X size={20} /></button>
             {!selectedMovie ? <div className="p-12 w-full text-center text-slate-400 flex items-center justify-center">Carregando detalhes...</div> : (
               <>
+<<<<<<< HEAD
                 <div className="order-2 md:order-1 w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-t md:border-t-0 md:border-r border-slate-800 overflow-y-auto shrink-0">
+=======
+                <div className="order-2 md:order-1 w-full md:w-1/3 lg:w-1/4 bg-slate-950 p-6 flex flex-col items-center border-t md:border-t-0 md:border-r border-slate-800 md:overflow-y-auto shrink-0">
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
                   <img src={`${IMG_URL}${selectedMovie.poster_path}`} className="w-32 md:w-full rounded-lg shadow-lg mb-6 object-cover hidden md:block" />
                   
                   <button onClick={toggleWatchlist} className={`hidden md:flex mb-6 w-full font-medium py-3 px-4 rounded-xl transition-all items-center justify-center gap-2 shadow-sm border ${watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'bg-slate-900 border-rose-600 text-rose-500' : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'}`}>
@@ -3422,7 +3444,11 @@ export default function App() {
                     {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista Pessoal' : 'Salvar na Lista'}
                   </button>
                   
+<<<<<<< HEAD
                   <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 overflow-hidden shrink-0">
+=======
+                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 overflow-hidden">
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3 text-center border-b border-slate-700 pb-2">{currentView === 'rooms' ? 'Sua Avaliação na Sala' : 'Registrar no Diário'}</h3>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1 text-center">Sua Nota</label>
@@ -3436,6 +3462,7 @@ export default function App() {
                         type="date"
                         value={dateWatched}
                         onChange={(e) => setDateWatched(e.target.value)}
+<<<<<<< HEAD
                         onClick={(e) => {
                           try {
                             e.currentTarget.showPicker?.();
@@ -3443,6 +3470,9 @@ export default function App() {
                         }}
                         style={{ colorScheme: 'dark' }}
                         className="w-full max-w-full min-w-0 box-border cursor-pointer bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600"
+=======
+                        className="block w-full min-w-0 max-w-full box-border appearance-none bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-sm leading-5 text-left focus:outline-none focus:border-rose-600"
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
                       />
                     </div>
                     <div className="mb-3">
@@ -3477,18 +3507,25 @@ export default function App() {
                           </h2>
                           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300 mb-2">
                             <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
+<<<<<<< HEAD
                             {formatRuntime(selectedMovie.runtime) && (
                               <>
                                 <span>•</span>
                                 <span className="font-bold">{formatRuntime(selectedMovie.runtime)}</span>
                               </>
                             )}
+=======
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
                             <div className="flex items-center gap-1 bg-yellow-500/10 text-yellow-500 px-2 py-0.5 rounded-md border border-yellow-500/20">
                               <Star size={11} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span>
                             </div>
                           </div>
                           <p className="text-xs text-rose-400 font-medium mb-3 leading-snug line-clamp-2">
+<<<<<<< HEAD
                             {selectedMovie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ')}
+=======
+                            {selectedMovie.genres?.map(g => g.name).join(', ')}
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
                           </p>
                         </div>
                         <button
@@ -3504,6 +3541,7 @@ export default function App() {
                     <div className="hidden md:block">
                       <h2 className="text-3xl md:text-5xl font-extrabold mb-2 text-white">{selectedMovie.title}</h2>
                       <div className="flex flex-wrap items-center gap-3 text-sm text-slate-300 mb-4">
+<<<<<<< HEAD
                         <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span>
                         {formatRuntime(selectedMovie.runtime) && (
                           <>
@@ -3513,6 +3551,10 @@ export default function App() {
                         )}
                         <span>•</span>
                         <span className="bg-slate-800 px-3 py-1 rounded-full border border-slate-700">{selectedMovie.genres?.map(g => mapGenreName(g.name)).filter(Boolean).join(', ')}</span>
+=======
+                        <span className="font-bold">{selectedMovie.release_date?.split('-')[0]}</span><span>•</span>
+                        <span className="bg-slate-800 px-3 py-1 rounded-full border border-slate-700">{selectedMovie.genres?.map(g => g.name).join(', ')}</span>
+>>>>>>> 66459d61900850a9e83052ef7d90f6e75039962b
                         <div className="flex items-center gap-1 ml-auto bg-yellow-500/10 text-yellow-500 px-3 py-1 rounded-full border border-yellow-500/20">
                           <Star size={12} className="fill-yellow-500" /> <span className="font-bold">{selectedMovie.vote_average?.toFixed(1)}</span> TMDB
                         </div>
