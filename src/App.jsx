@@ -4141,7 +4141,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <p className="text-slate-300 leading-relaxed text-sm md:text-base">{selectedMovie.overview}</p>
+              <p className="text-slate-300 leading-relaxed text-sm md:text-base">{selectedMovie.overview}</p>
               </div>
               <div>
                 <h4 className="text-sm font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-2"><Play size={16} className="text-rose-600" /> Trailer Oficial</h4>
