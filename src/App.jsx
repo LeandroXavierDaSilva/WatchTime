@@ -838,7 +838,7 @@ const maskBrDate = (raw) => {
   return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
 };
 
-const ModernDatePicker = ({ value, onChange }) => {
+const  = ({ value, onChange }) => {
   const todayIso = getTodayLocalIso();
   const initialIso = /^\d{4}-\d{2}-\d{2}$/.test(value || '') ? value : todayIso;
   const [initY, initM] = initialIso.split('-').map(Number);
@@ -1019,19 +1019,19 @@ const ModernDatePicker = ({ value, onChange }) => {
         <p className="text-[11px] text-rose-400 mt-1">Data inválida. Use o formato DD/MM/AAAA.</p>
       )}
 
-      {open && (
-        <div className="absolute left-0 right-0 mt-1.5 z-50 w-full max-w-[340px] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-3">
-          <div className="flex items-center justify-between gap-1 mb-2.5">
+        {open && (
+        <div className="fixed sm:absolute left-3 right-3 sm:left-0 sm:right-auto mt-1.5 z-[70] w-auto sm:w-[304px] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-3">
+          <div className="flex items-center justify-between gap-1.5 mb-2.5">
             <button
               type="button"
               onClick={handlePrev}
               aria-label="Anterior"
-              className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+              className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
             >
               <ChevronLeft size={16} />
             </button>
 
-            <div className="flex items-center gap-1 min-w-0">
+            <div className="flex items-center justify-center gap-1 min-w-0 flex-1">
               {mode === 'days' && (
                 <>
                   <button
@@ -1076,7 +1076,7 @@ const ModernDatePicker = ({ value, onChange }) => {
               type="button"
               onClick={handleNext}
               aria-label="Próximo"
-              className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+              className="w-7 h-7 shrink-0 rounded-lg flex items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
             >
               <ChevronRight size={16} />
             </button>
@@ -3820,7 +3820,7 @@ export default function App() {
                     {watchlist.some(w => w.tmdb_id === selectedMovie.id.toString()) ? 'Na Lista Pessoal' : 'Salvar na Lista'}
                   </button>
                   
-                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 overflow-hidden shrink-0">
+                  <div className="w-full bg-slate-900 p-4 rounded-xl border border-slate-800 overflow-visible shrink-0">
                     <h3 className="text-sm font-bold text-white uppercase tracking-wider mb-3 text-center border-b border-slate-700 pb-2">{currentView === 'rooms' ? 'Sua Avaliação na Sala' : 'Registrar no Diário'}</h3>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1 text-center">Sua Nota</label>
