@@ -939,16 +939,23 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   useEffect(() => {
     if (!open || !wheelMode) return;
     const middleCycleOffset = Math.floor(IOS_WHEEL_CYCLES / 2) * 12;
-    if (monthWheelRef.current) {
-      monthWheelRef.current.scrollTop = (middleCycleOffset + viewMonth) * IOS_WHEEL_ITEM_HEIGHT;
-    }
+    const monthTop = (middleCycleOffset + viewMonth) * IOS_WHEEL_ITEM_HEIGHT;
     const safeYear = clampYear(viewYear);
-    const yTop = (safeYear - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT;
-    if (yearWheelRef.current) {
-      yearWheelRef.current.scrollTop = yTop;
-    }
-    setYearScrollTop(yTop);
-  }, [open, wheelMode]);
+    const yearTop = (safeYear - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT;
+
+    setYearScrollTop(yearTop);
+
+    const rafId = requestAnimationFrame(() => {
+      if (monthWheelRef.current) {
+        monthWheelRef.current.scrollTop = monthTop;
+      }
+      if (yearWheelRef.current) {
+        yearWheelRef.current.scrollTop = yearTop;
+      }
+    });
+
+    return () => cancelAnimationFrame(rafId);
+  }, [open, wheelMode, viewMonth, viewYear]);
 
   const getDaysInMonth = (year, monthIdx) => {
     const dt = new Date(0, monthIdx + 1, 0);
