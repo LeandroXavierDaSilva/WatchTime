@@ -797,8 +797,8 @@ const FormattedText = ({ text }) => {
 };
 
 const IOS_MONTHS = [
-  'janeiro', 'fevereiro', 'março', 'abril', 'maio', 'junho',
-  'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
 ];
 const IOS_WEEKDAYS = ['DOM.', 'SEG.', 'TER.', 'QUA.', 'QUI.', 'SEX.', 'SÁB.'];
 const IOS_YEAR_MIN = 1900;
@@ -866,6 +866,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
 
   const [open, setOpen] = useState(false);
   const [wheelMode, setWheelMode] = useState(false);
+  const [isDraggingWheel, setIsDraggingWheel] = useState(false);
   const [text, setText] = useState(() => isoToBr(value));
   const [draftIso, setDraftIso] = useState(() => value || todayIso());
   const [viewYear, setViewYear] = useState(() => clampYear(+(value || todayIso()).split('-')[0]));
@@ -878,9 +879,22 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   const monthWheelRef = useRef(null);
   const yearWheelRef = useRef(null);
   const scrollTimerRef = useRef(null);
+  const clickSuppressTimerRef = useRef(null);
   const currentToday = todayIso();
+  const prevWheelModeRef = useRef(false);
+  const skipNextWheelScrollRef = useRef(false);
+  const dragStateRef = useRef({
+    activeRef: null,
+    startY: 0,
+    startScrollTop: 0,
+    moved: false,
+  });
+  const suppressClickRef = useRef(false);
 
-  useEffect(() => () => clearTimeout(scrollTimerRef.current), []);
+  useEffect(() => () => {
+    clearTimeout(scrollTimerRef.current);
+    clearTimeout(clickSuppressTimerRef.current);
+  }, []);
 
   useEffect(() => {
     setText(isoToBr(value));
@@ -926,36 +940,98 @@ function DesktopAndroidDatePicker({ value, onChange }) {
       }
     };
     const onResize = () => updatePosition();
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('pointerdown', onDown);
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onResize, true);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('pointerdown', onDown);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onResize, true);
     };
   }, [open]);
 
   useEffect(() => {
+    const wasWheel = prevWheelModeRef.current;
+    prevWheelModeRef.current = open && wheelMode;
+
     if (!open || !wheelMode) return;
+    if (wasWheel) return;
+
     const middleCycleOffset = Math.floor(IOS_WHEEL_CYCLES / 2) * 12;
     const monthTop = (middleCycleOffset + viewMonth) * IOS_WHEEL_ITEM_HEIGHT;
     const safeYear = clampYear(viewYear);
     const yearTop = (safeYear - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT;
 
+    skipNextWheelScrollRef.current = true;
     setYearScrollTop(yearTop);
 
-    const rafId = requestAnimationFrame(() => {
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
       if (monthWheelRef.current) {
         monthWheelRef.current.scrollTop = monthTop;
       }
       if (yearWheelRef.current) {
         yearWheelRef.current.scrollTop = yearTop;
       }
+      raf2 = requestAnimationFrame(() => {
+        skipNextWheelScrollRef.current = false;
+      });
     });
 
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
   }, [open, wheelMode, viewMonth, viewYear]);
+
+  const startWheelDrag = (ref, e) => {
+    if (e.button !== 0 || !ref.current) return;
+    dragStateRef.current = {
+      activeRef: ref,
+      startY: e.clientY,
+      startScrollTop: ref.current.scrollTop,
+      moved: false,
+    };
+    setIsDraggingWheel(true);
+  };
+
+  useEffect(() => {
+    const onMouseMove = (e) => {
+      const state = dragStateRef.current;
+      const el = state.activeRef?.current;
+      if (!el) return;
+
+      const deltaY = e.clientY - state.startY;
+      if (Math.abs(deltaY) > 4) {
+        state.moved = true;
+      }
+      if (state.moved) {
+        el.scrollTop = state.startScrollTop - deltaY;
+      }
+    };
+
+    const onMouseUp = () => {
+      const state = dragStateRef.current;
+      if (!state.activeRef) return;
+      if (state.moved) {
+        suppressClickRef.current = true;
+        clearTimeout(clickSuppressTimerRef.current);
+        clickSuppressTimerRef.current = setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+      state.activeRef = null;
+      state.moved = false;
+      setIsDraggingWheel(false);
+    };
+
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, []);
 
   const getDaysInMonth = (year, monthIdx) => {
     const dt = new Date(0, monthIdx + 1, 0);
@@ -979,7 +1055,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   };
 
   const handleMonthScroll = () => {
-    if (!monthWheelRef.current) return;
+    if (skipNextWheelScrollRef.current || !monthWheelRef.current) return;
     clearTimeout(scrollTimerRef.current);
     scrollTimerRef.current = setTimeout(() => {
       const el = monthWheelRef.current;
@@ -1000,7 +1076,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   };
 
   const handleYearScroll = () => {
-    if (!yearWheelRef.current) return;
+    if (skipNextWheelScrollRef.current || !yearWheelRef.current) return;
     const currentTop = yearWheelRef.current.scrollTop;
     setYearScrollTop(currentTop);
 
@@ -1185,7 +1261,11 @@ function DesktopAndroidDatePicker({ value, onChange }) {
               <div
                 ref={monthWheelRef}
                 onScroll={handleMonthScroll}
-                className="overflow-y-auto snap-y snap-mandatory py-[90px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                onMouseDown={(e) => startWheelDrag(monthWheelRef, e)}
+                style={{ overscrollBehavior: 'contain' }}
+                className={`overflow-y-auto py-[90px] cursor-grab active:cursor-grabbing [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
+                  isDraggingWheel ? '' : 'snap-y snap-mandatory'
+                }`}
               >
                 {IOS_WHEEL_ITEMS.map((item) => {
                   const isCurrent = item.month === viewMonth;
@@ -1193,7 +1273,10 @@ function DesktopAndroidDatePicker({ value, onChange }) {
                     <button
                       key={item.index}
                       type="button"
-                      onClick={() => applyMonthSelection(item.month, item.index)}
+                      onClick={() => {
+                        if (suppressClickRef.current) return;
+                        applyMonthSelection(item.month, item.index);
+                      }}
                       className={`w-full h-10 snap-center flex items-center justify-center text-[17px] tracking-[-0.015em] transition ${
                         isCurrent ? 'text-white font-semibold' : 'text-slate-400/80'
                       }`}
@@ -1207,8 +1290,15 @@ function DesktopAndroidDatePicker({ value, onChange }) {
               <div
                 ref={yearWheelRef}
                 onScroll={handleYearScroll}
-                style={{ height: IOS_WHEEL_VIEWPORT_HEIGHT }}
-                className="overflow-y-auto snap-y snap-mandatory [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                onMouseDown={(e) => startWheelDrag(yearWheelRef, e)}
+                style={{
+                  height: IOS_WHEEL_VIEWPORT_HEIGHT,
+                  overscrollBehavior: 'contain',
+                  overflowAnchor: 'none',
+                }}
+                className={`overflow-y-auto cursor-grab active:cursor-grabbing [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
+                  isDraggingWheel ? '' : 'snap-y snap-mandatory'
+                }`}
               >
                 <div
                   style={{
@@ -1222,6 +1312,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
                       key={y}
                       type="button"
                       onClick={() => {
+                        if (suppressClickRef.current) return;
                         const safeY = clampYear(y);
                         setViewYear(safeY);
                         const maxD = getDaysInMonth(safeY, viewMonth);
