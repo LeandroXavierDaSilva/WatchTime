@@ -963,24 +963,41 @@ function DesktopAndroidDatePicker({ value, onChange }) {
     const yearTop = (safeYear - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT;
 
     skipNextWheelScrollRef.current = true;
+    clearTimeout(scrollTimerRef.current);
     setYearScrollTop(yearTop);
 
-    let raf2 = 0;
-    const raf1 = requestAnimationFrame(() => {
-      if (monthWheelRef.current) {
-        monthWheelRef.current.scrollTop = monthTop;
+    let rafId = 0;
+    let releaseTimerId = 0;
+
+    const applyPositions = () => {
+      const mEl = monthWheelRef.current;
+      const yEl = yearWheelRef.current;
+
+      if (mEl) {
+        const prevBehavior = mEl.style.scrollBehavior;
+        mEl.style.scrollBehavior = 'auto';
+        mEl.scrollTop = monthTop;
+        mEl.style.scrollBehavior = prevBehavior;
       }
-      if (yearWheelRef.current) {
-        yearWheelRef.current.scrollTop = yearTop;
+      if (yEl) {
+        const prevBehavior = yEl.style.scrollBehavior;
+        yEl.style.scrollBehavior = 'auto';
+        yEl.scrollTop = yearTop;
+        yEl.style.scrollBehavior = prevBehavior;
       }
-      raf2 = requestAnimationFrame(() => {
+    };
+
+    rafId = requestAnimationFrame(() => {
+      applyPositions();
+      releaseTimerId = window.setTimeout(() => {
+        applyPositions();
         skipNextWheelScrollRef.current = false;
-      });
+      }, 120);
     });
 
     return () => {
-      cancelAnimationFrame(raf1);
-      cancelAnimationFrame(raf2);
+      cancelAnimationFrame(rafId);
+      clearTimeout(releaseTimerId);
     };
   }, [open, wheelMode, viewMonth, viewYear]);
 
