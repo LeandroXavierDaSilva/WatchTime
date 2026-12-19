@@ -878,11 +878,15 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   const popRef = useRef(null);
   const monthWheelRef = useRef(null);
   const yearWheelRef = useRef(null);
-  const scrollTimerRef = useRef(null);
+  const monthScrollTimerRef = useRef(null);
+  const yearScrollTimerRef = useRef(null);
   const clickSuppressTimerRef = useRef(null);
   const currentToday = todayIso();
-  const prevWheelModeRef = useRef(false);
   const skipNextWheelScrollRef = useRef(false);
+  const viewMonthRef = useRef(viewMonth);
+  const viewYearRef = useRef(viewYear);
+  viewMonthRef.current = viewMonth;
+  viewYearRef.current = viewYear;
   const dragStateRef = useRef({
     activeRef: null,
     startY: 0,
@@ -892,7 +896,8 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   const suppressClickRef = useRef(false);
 
   useEffect(() => () => {
-    clearTimeout(scrollTimerRef.current);
+    clearTimeout(monthScrollTimerRef.current);
+    clearTimeout(yearScrollTimerRef.current);
     clearTimeout(clickSuppressTimerRef.current);
   }, []);
 
@@ -906,16 +911,32 @@ function DesktopAndroidDatePicker({ value, onChange }) {
     }
   }, [value]);
 
-  const updatePosition = () => {
+const updatePosition = () => {
     if (!rootRef.current) return;
     const r = rootRef.current.getBoundingClientRect();
     const width = Math.min(340, window.innerWidth - 24);
     const left = Math.min(Math.max(12, r.left), window.innerWidth - width - 12);
-    const popHeight = 360;
-    const top = r.bottom + 8 + popHeight > window.innerHeight
-      ? Math.max(12, r.top - popHeight - 8)
-      : r.bottom + 8;
-    setCoords({ top, left, width });
+    const measuredHeight = popRef.current?.getBoundingClientRect().height || 400;
+    const gap = 8;
+    const spaceBelow = window.innerHeight - r.bottom - gap - 12;
+    const spaceAbove = r.top - gap - 12;
+
+    let top;
+    if (measuredHeight <= spaceBelow) {
+      top = r.bottom + gap;
+    } else if (measuredHeight <= spaceAbove) {
+      top = r.top - measuredHeight - gap;
+    } else {
+      top = spaceAbove >= spaceBelow
+        ? Math.max(12, r.top - measuredHeight - gap)
+        : Math.max(12, Math.min(r.bottom + gap, window.innerHeight - measuredHeight - 12));
+    }
+
+    setCoords((prev) =>
+      prev.top === top && prev.left === left && prev.width === width
+        ? prev
+        : { top, left, width }
+    );
   };
 
   const openPicker = () => {
@@ -939,31 +960,45 @@ function DesktopAndroidDatePicker({ value, onChange }) {
         setOpen(false);
       }
     };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
     const onResize = () => updatePosition();
     document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onResize, true);
     return () => {
       document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onResize, true);
     };
   }, [open]);
 
   useEffect(() => {
-    const wasWheel = prevWheelModeRef.current;
-    prevWheelModeRef.current = open && wheelMode;
+    if (!open) return;
+    const rafId = requestAnimationFrame(() => updatePosition());
+    return () => cancelAnimationFrame(rafId);
+  }, [open, wheelMode, viewMonth, viewYear]);
 
-    if (!open || !wheelMode) return;
-    if (wasWheel) return;
+  useEffect(() => {
+    if (!open || !wheelMode) {
+      skipNextWheelScrollRef.current = false;
+      return;
+    }
 
     const middleCycleOffset = Math.floor(IOS_WHEEL_CYCLES / 2) * 12;
-    const monthTop = (middleCycleOffset + viewMonth) * IOS_WHEEL_ITEM_HEIGHT;
-    const safeYear = clampYear(viewYear);
+    const monthTop = (middleCycleOffset + viewMonthRef.current) * IOS_WHEEL_ITEM_HEIGHT;
+    const safeYear = clampYear(viewYearRef.current);
     const yearTop = (safeYear - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT;
 
     skipNextWheelScrollRef.current = true;
-    clearTimeout(scrollTimerRef.current);
+    clearTimeout(monthScrollTimerRef.current);
+    clearTimeout(yearScrollTimerRef.current);
     setYearScrollTop(yearTop);
 
     let rafId = 0;
@@ -998,8 +1033,9 @@ function DesktopAndroidDatePicker({ value, onChange }) {
     return () => {
       cancelAnimationFrame(rafId);
       clearTimeout(releaseTimerId);
+      skipNextWheelScrollRef.current = false;
     };
-  }, [open, wheelMode, viewMonth, viewYear]);
+  }, [open, wheelMode]);
 
   const startWheelDrag = (ref, e) => {
     if (e.button !== 0 || !ref.current) return;
@@ -1059,9 +1095,11 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   const applyMonthSelection = (monthIdx, targetCycleIndex = null) => {
     const normalized = ((monthIdx % 12) + 12) % 12;
     setViewMonth(normalized);
-    const maxD = getDaysInMonth(viewYear, normalized);
-    const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
-    setDraftIso(toIso(viewYear, normalized + 1, curD));
+    setDraftIso((prev) => {
+      const maxD = getDaysInMonth(viewYearRef.current, normalized);
+      const curD = Math.min(+prev.split('-')[2] || 1, maxD);
+      return toIso(viewYearRef.current, normalized + 1, curD);
+    });
 
     if (monthWheelRef.current && targetCycleIndex !== null) {
       monthWheelRef.current.scrollTo({
@@ -1073,21 +1111,26 @@ function DesktopAndroidDatePicker({ value, onChange }) {
 
   const handleMonthScroll = () => {
     if (skipNextWheelScrollRef.current || !monthWheelRef.current) return;
-    clearTimeout(scrollTimerRef.current);
-    scrollTimerRef.current = setTimeout(() => {
+    clearTimeout(monthScrollTimerRef.current);
+    monthScrollTimerRef.current = setTimeout(() => {
       const el = monthWheelRef.current;
       if (!el) return;
       const rawIdx = Math.round(el.scrollTop / IOS_WHEEL_ITEM_HEIGHT);
       const clampedIdx = Math.max(0, Math.min(IOS_WHEEL_ITEMS.length - 1, rawIdx));
       const normalized = clampedIdx % 12;
       setViewMonth(normalized);
-      const maxD = getDaysInMonth(viewYear, normalized);
-      const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
-      setDraftIso(toIso(viewYear, normalized + 1, curD));
+      setDraftIso((prev) => {
+        const maxD = getDaysInMonth(viewYearRef.current, normalized);
+        const curD = Math.min(+prev.split('-')[2] || 1, maxD);
+        return toIso(viewYearRef.current, normalized + 1, curD);
+      });
 
       if (clampedIdx < 12 || clampedIdx >= IOS_WHEEL_ITEMS.length - 12) {
         const recentered = Math.floor(IOS_WHEEL_CYCLES / 2) * 12 + normalized;
+        const prevBehavior = el.style.scrollBehavior;
+        el.style.scrollBehavior = 'auto';
         el.scrollTop = recentered * IOS_WHEEL_ITEM_HEIGHT;
+        el.style.scrollBehavior = prevBehavior;
       }
     }, 90);
   };
@@ -1097,8 +1140,8 @@ function DesktopAndroidDatePicker({ value, onChange }) {
     const currentTop = yearWheelRef.current.scrollTop;
     setYearScrollTop(currentTop);
 
-    clearTimeout(scrollTimerRef.current);
-    scrollTimerRef.current = setTimeout(() => {
+    clearTimeout(yearScrollTimerRef.current);
+    yearScrollTimerRef.current = setTimeout(() => {
       const el = yearWheelRef.current;
       if (!el) return;
       const idx = Math.max(
@@ -1107,15 +1150,21 @@ function DesktopAndroidDatePicker({ value, onChange }) {
       );
       const yr = IOS_YEAR_MIN + idx;
       setViewYear(yr);
-      const maxD = getDaysInMonth(yr, viewMonth);
-      const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
-      setDraftIso(toIso(yr, viewMonth + 1, curD));
+      setDraftIso((prev) => {
+        const maxD = getDaysInMonth(yr, viewMonthRef.current);
+        const curD = Math.min(+prev.split('-')[2] || 1, maxD);
+        return toIso(yr, viewMonthRef.current + 1, curD);
+      });
     }, 90);
   };
 
   const handleTextChange = (e) => {
     const masked = maskBr(e.target.value);
     setText(masked);
+    if (!masked) {
+      onChange('');
+      return;
+    }
     const parsed = brToIso(masked);
     if (parsed) {
       const [y, m] = parsed.split('-').map(Number);
@@ -1125,7 +1174,6 @@ function DesktopAndroidDatePicker({ value, onChange }) {
       onChange(parsed);
     }
   };
-
   const commitDraft = () => {
     onChange(draftIso);
     setText(isoToBr(draftIso));
@@ -1214,7 +1262,11 @@ function DesktopAndroidDatePicker({ value, onChange }) {
               className="flex items-center gap-1 text-[17px] font-semibold tracking-[-0.015em] text-white hover:text-sky-300 transition"
             >
               <span>{IOS_MONTHS[viewMonth]} de {viewYear}</span>
-              <span className="text-sky-400 text-base leading-none">{wheelMode ? '⌄' : '›'}</span>
+              <ChevronRight
+                size={18}
+                strokeWidth={2.2}
+                className={`text-sky-400 transition-transform duration-200 ${wheelMode ? 'rotate-90' : ''}`}
+              />
             </button>
 
             {!wheelMode && (
@@ -1272,14 +1324,18 @@ function DesktopAndroidDatePicker({ value, onChange }) {
               </div>
             </>
           ) : (
-            <div className="relative grid grid-cols-2 gap-2 h-[220px] py-1">
+            <div className="relative grid grid-cols-2 gap-2 h-[220px]">
               <div className="pointer-events-none absolute inset-x-1 top-1/2 -translate-y-1/2 h-10 rounded-xl bg-white/10 border border-white/10" />
 
               <div
                 ref={monthWheelRef}
                 onScroll={handleMonthScroll}
                 onMouseDown={(e) => startWheelDrag(monthWheelRef, e)}
-                style={{ overscrollBehavior: 'contain' }}
+                style={{
+                  height: IOS_WHEEL_VIEWPORT_HEIGHT,
+                  overscrollBehavior: 'contain',
+                  overflowAnchor: 'none',
+                }}
                 className={`overflow-y-auto py-[90px] cursor-grab active:cursor-grabbing [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
                   isDraggingWheel ? '' : 'snap-y snap-mandatory'
                 }`}
@@ -1332,9 +1388,11 @@ function DesktopAndroidDatePicker({ value, onChange }) {
                         if (suppressClickRef.current) return;
                         const safeY = clampYear(y);
                         setViewYear(safeY);
-                        const maxD = getDaysInMonth(safeY, viewMonth);
-                        const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
-                        setDraftIso(toIso(safeY, viewMonth + 1, curD));
+                        setDraftIso((prev) => {
+                          const maxD = getDaysInMonth(safeY, viewMonthRef.current);
+                          const curD = Math.min(+prev.split('-')[2] || 1, maxD);
+                          return toIso(safeY, viewMonthRef.current + 1, curD);
+                        });
                         if (yearWheelRef.current) {
                           yearWheelRef.current.scrollTo({
                             top: (safeY - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT,
@@ -1437,6 +1495,7 @@ export default function App() {
 
   const [profileQuery, setProfileQuery] = useState('');
   const [profileMeta, setProfileMeta] = useState({}); 
+  const profileMetaRef = useRef({});
   const [profileMetaLoading, setProfileMetaLoading] = useState(false);
   const metaRequested = useRef(new Set());
   const catalogCursor = useRef({ phase: 'recent', page: 0, totalPages: 1 });
@@ -1470,7 +1529,7 @@ export default function App() {
   const [rating, setRating] = useState(0);
   const [review, setReview] = useState('');
   const [platform, setPlatform] = useState('');
-  const [dateWatched, setDateWatched] = useState(new Date().toISOString().split('T')[0]);
+  const [dateWatched, setDateWatched] = useState(() => todayIso());
 
   const [publicProfile, setPublicProfile] = useState({ name: '', diary: [], watchlist: [], loading: false });
   const [profileTab, setProfileTab] = useState('diary'); 
@@ -1535,7 +1594,7 @@ export default function App() {
     return () => {
       supabase.removeChannel(trainingChannel);
     };
-  }, [session]);
+  }, [session?.user?.id]);
 
   useEffect(() => {
     if (!session || !supabase) return;
@@ -1560,15 +1619,19 @@ export default function App() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'room_session_votes' }, () => {
         if (currentRoomRef.current?.id) fetchRoomSessionVotes(currentRoomRef.current.id);
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'diary' }, () => {
-        fetchDiary(session.user.id);
-      })
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'diary', filter: `user_id=eq.${session.user.id}` },
+        () => {
+          fetchDiary(session.user.id);
+        }
+      )
       .subscribe();
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [session]);
+  }, [session?.user?.id]);
 
   const fetchDiary = async (userId) => {
     let { data: dData, error } = await supabase.from('diary').select('*').eq('user_id', userId).order('date_watched', { ascending: false });
@@ -1586,7 +1649,7 @@ export default function App() {
     if (!session?.user?.id || !supabase) return;
     const fetchUserData = async () => {
       const { data: roleData } = await supabase.from('user_roles').select('is_admin').eq('user_id', session.user.id).maybeSingle();
-      if (roleData && roleData.is_admin) setIsAdmin(true);
+      setIsAdmin(Boolean(roleData?.is_admin));
       const { data: wData } = await supabase.from('watchlist').select('*').eq('user_id', session.user.id);
       if (wData) setWatchlist(wData);
       const { data: pData } = await supabase.from('profiles').select('avatar').eq('user_id', session.user.id).maybeSingle();
@@ -1594,7 +1657,7 @@ export default function App() {
       await fetchDiary(session.user.id);
     };
     fetchUserData();
-  }, [session]);
+  }, [session?.user?.id]);
 
   useEffect(() => {
     const delayDebounceFn = setTimeout(async () => {
@@ -1661,7 +1724,7 @@ export default function App() {
   useEffect(() => {
     if (session && currentView === 'home' && searchQuery === '') loadMovies(1, true);
     if (session && currentView === 'rooms') fetchRooms();
-  }, [session, currentView, genreFilter]);
+  }, [session?.user?.id, currentView, genreFilter]);
 
   useEffect(() => {
     if (session && currentView === 'ai' && diaryLoaded) {
@@ -1678,7 +1741,7 @@ export default function App() {
 
   const ensureMeta = async (ids) => {
     const todo = [...new Set(ids.map(String))].filter(id => id && id !== 'undefined' && !metaRequested.current.has(id));
-    if (todo.length === 0) return;
+    if (todo.length === 0) return profileMetaRef.current;
     todo.forEach(id => metaRequested.current.add(id));
     setProfileMetaLoading(true);
     for (let i = 0; i < todo.length; i += 8) {
@@ -1698,9 +1761,12 @@ export default function App() {
           }];
         } catch (e) { metaRequested.current.delete(id); return null; }
       }));
-      setProfileMeta(prev => ({ ...prev, ...Object.fromEntries(entries.filter(Boolean)) }));
+      const merged = { ...profileMetaRef.current, ...Object.fromEntries(entries.filter(Boolean)) };
+      profileMetaRef.current = merged;
+      setProfileMeta(merged);
     }
     setProfileMetaLoading(false);
+    return profileMetaRef.current;
   };
 
   useEffect(() => {
@@ -1761,10 +1827,10 @@ export default function App() {
     const cur = catalogCursor.current;
 
     const now = new Date();
-    const today = now.toISOString().split('T')[0];
+    const today = todayIso();
     const cutoffObj = new Date(now);
     cutoffObj.setMonth(cutoffObj.getMonth() - 18);
-    const cutoffDate = cutoffObj.toISOString().split('T')[0];
+    const cutoffDate = toIso(cutoffObj.getFullYear(), cutoffObj.getMonth() + 1, cutoffObj.getDate());
 
     const genreParam = genreFilter === '' ? '' : `&with_genres=${genreFilter}`;
     const rankRecentFame = (list) => {
@@ -2070,7 +2136,7 @@ export default function App() {
         }
       } 
       else if (intent === 'lancamentos') {
-        const today = new Date().toISOString().split('T')[0];
+        const today = todayIso();
         const targetYear = entities.year || new Date().getFullYear();
         const extraParams = [];
         const filterLabels = [];
@@ -2178,11 +2244,11 @@ export default function App() {
         if (watchlist.length === 0) {
           replyText = 'Sua lista "Para ver depois" está vazia no momento! Salve alguns filmes no Catálogo para eu escolher por você.';
         } else {
-          await ensureMeta(watchlist.map(w => w.tmdb_id));
+          const latestMeta = await ensureMeta(watchlist.map(w => w.tmdb_id));
           let pool = watchlist;
           if (entities.genreName) {
             const byGenre = watchlist.filter(w => {
-              const g = formatGenreList(profileMeta[String(w.tmdb_id)]?.genre || '');
+              const g = formatGenreList(latestMeta[String(w.tmdb_id)]?.genre || '');
               return norm(g).includes(norm(entities.genreName));
             });
             if (byGenre.length > 0) pool = byGenre;
@@ -2324,7 +2390,7 @@ export default function App() {
     setRating(existingEntry ? existingEntry.rating : 0);
     setReview(existingEntry?.review || '');
     setPlatform(existingEntry?.platform || '');
-    setDateWatched(existingEntry?.date_watched || new Date().toISOString().split('T')[0]);
+    setDateWatched(existingEntry?.date_watched || todayIso());
 
     try {
       const res = await fetch(`${BASE_URL}/movie/${id}?api_key=${TMDB_API_KEY}&language=pt-BR&append_to_response=videos,credits,watch/providers`);
@@ -2338,18 +2404,22 @@ export default function App() {
     const isSaved = watchlist.find(w => w.tmdb_id === movieId);
     try {
       if (isSaved) {
-        await supabase.from('watchlist').delete().match({ user_id: session.user.id, tmdb_id: movieId });
-        setWatchlist(watchlist.filter(w => w.tmdb_id !== movieId));
+        const { error } = await supabase.from('watchlist').delete().match({ user_id: session.user.id, tmdb_id: movieId });
+        if (error) throw error;
+        setWatchlist(prev => prev.filter(w => w.tmdb_id !== movieId));
         setRoomMemberWatchlists(prev => prev.filter(w => !(w.user_id === session.user.id && String(w.tmdb_id) === movieId)));
         showToast('Removido da sua lista');
       } else {
         const newEntry = { user_id: session.user.id, tmdb_id: movieId, title: selectedMovie.title, poster_path: selectedMovie.poster_path };
-        await supabase.from('watchlist').insert([newEntry]);
-        setWatchlist([...watchlist, newEntry]);
+        const { error } = await supabase.from('watchlist').insert([newEntry]);
+        if (error) throw error;
+        setWatchlist(prev => [...prev, newEntry]);
         setRoomMemberWatchlists(prev => [...prev, newEntry]);
         showToast('Adicionado à sua lista!');
       }
-    } catch (e) {}
+    } catch (e) {
+      showToast(`Erro ao atualizar sua lista: ${e.message}`, 'error');
+    }
   };
 
   const saveToDiary = async () => {
@@ -2365,14 +2435,15 @@ export default function App() {
     const countryCode = selectedMovie.origin_country?.[0] || selectedMovie.production_countries?.[0]?.iso_3166_1 || '';
     const country = countryName(countryCode) || 'N/A';
 
+    const finalDateWatched = dateWatched || todayIso();
     const fullDiaryEntry = {
       user_id: session.user.id, tmdb_id: movieId, title: selectedMovie.title, poster_path: selectedMovie.poster_path,
-      year, director, actors, rating, review, platform, date_watched: dateWatched, genre, country
+      year, director, actors, rating, review, platform, date_watched: finalDateWatched, genre, country
     };
 
     const safeDiaryEntry = {
       user_id: session.user.id, tmdb_id: movieId, title: selectedMovie.title, poster_path: selectedMovie.poster_path,
-      rating, review, platform, date_watched: dateWatched
+      rating, review, platform, date_watched: finalDateWatched
     };
 
     const performSave = async (tableName, fullEntry, safeEntry, matchCriteria) => {
@@ -2554,17 +2625,25 @@ export default function App() {
   };
 
   const joinRoom = async () => {
-    if (!joinRoomCode.trim()) return showToast('Digite o código', 'error');
+    const cleanCode = joinRoomCode.trim().toUpperCase();
+    if (!cleanCode) return showToast('Digite o código', 'error');
     const userName = session.user.user_metadata?.full_name || session.user.email.split('@')[0];
     
-    const { data } = await supabase.from('rooms').select('*').eq('room_code', joinRoomCode.toUpperCase()).maybeSingle();
+    const { data, error: roomError } = await supabase.from('rooms').select('*').eq('room_code', cleanCode).maybeSingle();
+    if (roomError) {
+      showToast(`Erro ao buscar sala: ${roomError.message}`, 'error');
+      return;
+    }
     
     if (data) { 
       const { error: linkError } = await supabase.from('membros_sala').insert([{ sala_id: data.id, user_id: session.user.id, user_name: userName }]);
-      if (linkError) console.log("Usuário já está na sala ou ocorreu um erro:", linkError.message);
+      if (linkError && linkError.code !== '23505') {
+        showToast(`Não foi possível entrar na sala: ${linkError.message}`, 'error');
+        return;
+      }
 
       setJoinRoomCode(''); 
-      showToast('Bem-vinda(o)! A sala agora está salva no seu perfil.');
+      showToast(linkError?.code === '23505' ? 'Você já participa desta sala!' : 'Bem-vinda(o)! A sala agora está salva no seu perfil.');
       openRoom(data); 
       fetchRooms(); 
     } 
@@ -3127,12 +3206,12 @@ export default function App() {
 
                             {msg.movies && msg.movies.length > 0 && (
                               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 mt-3 pt-2.5 border-t border-slate-800">
-                                {msg.movies.map(m => (
+                                {msg.movies.map((m, idx) => (
                                   <div
-                                    key={m.id}
+                                    key={`${m.id}-${m.roomName || idx}`}
                                     onClick={() => openModal(m.id, {
-                                      prompt: lastChatContext.prompt,
-                                      intent: lastChatContext.intent,
+                                      prompt: msg.sourcePrompt || lastChatContext.prompt,
+                                      intent: msg.suggestedIntent || lastChatContext.intent,
                                       movieTitle: m.title
                                     })}
                                     className="group cursor-pointer bg-slate-900 border border-slate-800 hover:border-rose-600 rounded-xl overflow-hidden transition-all"
@@ -3374,9 +3453,7 @@ export default function App() {
                                 )}
                               </span>
                               <span className="text-slate-400 shrink-0 tabular-nums">
-                                {g.isOther
-                                  ? `${g.count} ${g.count === 1 ? 'filme' : 'filmes'} (${g.pct}%)`
-                                  : `${g.count} ${g.count === 1 ? 'filme' : 'filmes'} (${g.pct}%)`}
+                                {g.count} {g.count === 1 ? 'filme' : 'filmes'} ({g.pct}%)
                               </span>
                             </div>
                             <div className="w-full h-2 bg-slate-900 rounded-full overflow-hidden border border-slate-800">
@@ -3776,7 +3853,7 @@ export default function App() {
                       {publicProfile.diary.length === 0 ? <p className="text-sm text-slate-500 bg-slate-900 p-8 rounded-lg text-center">Nenhum filme avaliado ainda.</p> : (
                         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 md:gap-6">
                           {publicProfile.diary.map(entry => (
-                            <div key={entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
+                            <div key={entry.id || entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
                               <div className="w-full sm:w-40 md:w-48 shrink-0 relative aspect-[2/3]">
                                  {entry.poster_path && <img src={`${IMG_URL}${entry.poster_path}`} className="w-full h-full object-cover border-b sm:border-b-0 sm:border-r border-slate-800" />}
                                  <div className="absolute top-2 left-2 bg-rose-600 text-white text-xs font-bold px-2 py-1 rounded shadow flex items-center gap-1 z-10">
@@ -3945,7 +4022,7 @@ export default function App() {
                    ) : (
                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 md:gap-6">
                        {finalDiary.map(entry => (
-                         <div key={entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
+                         <div key={entry.id || entry.tmdb_id} onClick={() => openModal(entry.tmdb_id)} className="flex flex-col sm:flex-row bg-slate-900 rounded-xl overflow-hidden cursor-pointer hover:bg-slate-800 hover:border-slate-600 transition-all border border-slate-800 shadow relative group">
                            <div className="w-full sm:w-40 md:w-48 shrink-0 relative aspect-[2/3]">
                               {entry.poster_path && <img src={`${IMG_URL}${entry.poster_path}`} className="w-full h-full object-cover border-b sm:border-b-0 sm:border-r border-slate-800" />}
                               <div className="absolute top-2 left-2 bg-rose-600 text-white text-xs font-bold px-2 py-1 rounded shadow flex items-center gap-1 z-10">
