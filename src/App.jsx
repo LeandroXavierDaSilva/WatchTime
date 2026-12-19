@@ -829,7 +829,27 @@ const maskBr = (v) => {
   return `${d.slice(0, 2)}/${d.slice(2, 4)}/${d.slice(4)}`;
 };
 
-function ModernDatePicker({ value, onChange }) {
+const isIosDevice = () => {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const iOsByUa = /iPad|iPhone|iPod/.test(ua);
+  const iPadOsDesktopMode = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+  return iOsByUa || iPadOsDesktopMode;
+};
+
+function IosNativeDateInput({ value, onChange }) {
+  return (
+    <input
+      type="date"
+      value={value || ''}
+      onChange={(e) => onChange(e.target.value)}
+      style={{ colorScheme: 'dark', WebkitAppearance: 'none' }}
+      className="block w-full max-w-full min-w-0 box-border appearance-none cursor-pointer bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-white text-xs sm:text-sm text-left focus:outline-none focus:border-rose-600"
+    />
+  );
+}
+
+function DesktopAndroidDatePicker({ value, onChange }) {
   const [open, setOpen] = useState(false);
   const [wheelMode, setWheelMode] = useState(false);
   const [text, setText] = useState(() => isoToBr(value));
@@ -907,7 +927,7 @@ function ModernDatePicker({ value, onChange }) {
     if (yearWheelRef.current && yIdx >= 0) {
       yearWheelRef.current.scrollTop = yIdx * itemH;
     }
-  }, [open, wheelMode]);
+  }, [open, wheelMode, viewMonth, viewYear]);
 
   const handleTextChange = (e) => {
     const masked = maskBr(e.target.value);
@@ -974,7 +994,7 @@ function ModernDatePicker({ value, onChange }) {
         </button>
       </div>
 
-{open && typeof document !== 'undefined' && createPortal(
+      {open && typeof document !== 'undefined' && createPortal(
         <div
           ref={popRef}
           style={{ top: coords.top, left: coords.left, width: coords.width }}
@@ -1115,6 +1135,13 @@ function ModernDatePicker({ value, onChange }) {
       )}
     </div>
   );
+}
+
+function ModernDatePicker({ value, onChange }) {
+  if (isIosDevice()) {
+    return <IosNativeDateInput value={value} onChange={onChange} />;
+  }
+  return <DesktopAndroidDatePicker value={value} onChange={onChange} />;
 }
 
 export default function App() {
