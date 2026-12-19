@@ -801,10 +801,20 @@ const IOS_MONTHS = [
   'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'
 ];
 const IOS_WEEKDAYS = ['DOM.', 'SEG.', 'TER.', 'QUA.', 'QUI.', 'SEX.', 'SÁB.'];
-const IOS_YEARS = Array.from({ length: 121 }, (_, i) => 1930 + i);
+const IOS_YEAR_MIN = 1900;
+const IOS_YEAR_MAX = 9999;
+const IOS_YEAR_COUNT = IOS_YEAR_MAX - IOS_YEAR_MIN + 1;
+const IOS_WHEEL_ITEM_HEIGHT = 40;
+const IOS_WHEEL_VIEWPORT_HEIGHT = 220;
+const IOS_WHEEL_PADDING = (IOS_WHEEL_VIEWPORT_HEIGHT - IOS_WHEEL_ITEM_HEIGHT) / 2;
+const IOS_WHEEL_CYCLES = 5;
+const IOS_WHEEL_ITEMS = Array.from(
+  { length: IOS_MONTHS.length * IOS_WHEEL_CYCLES },
+  (_, i) => ({ index: i, month: i % 12, label: IOS_MONTHS[i % 12] })
+);
 
 const pad2 = (n) => String(n).padStart(2, '0');
-const toIso = (y, m, d) => `${y}-${pad2(m)}-${pad2(d)}`;
+const toIso = (y, m, d) => `${String(y).padStart(4, '0')}-${pad2(m)}-${pad2(d)}`;
 const todayIso = () => {
   const t = new Date();
   return toIso(t.getFullYear(), t.getMonth() + 1, t.getDate());
@@ -818,7 +828,9 @@ const brToIso = (br) => {
   const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec((br || '').trim());
   if (!m) return null;
   const d = +m[1], mo = +m[2], y = +m[3];
-  const dt = new Date(y, mo - 1, d);
+  if (y < IOS_YEAR_MIN || y > IOS_YEAR_MAX) return null;
+  const dt = new Date(0, mo - 1, d);
+  dt.setFullYear(y);
   if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
   return toIso(y, mo, d);
 };
@@ -850,25 +862,32 @@ function IosNativeDateInput({ value, onChange }) {
 }
 
 function DesktopAndroidDatePicker({ value, onChange }) {
+  const clampYear = (y) => Math.max(IOS_YEAR_MIN, Math.min(IOS_YEAR_MAX, y));
+
   const [open, setOpen] = useState(false);
   const [wheelMode, setWheelMode] = useState(false);
   const [text, setText] = useState(() => isoToBr(value));
   const [draftIso, setDraftIso] = useState(() => value || todayIso());
-  const [viewYear, setViewYear] = useState(() => +(value || todayIso()).split('-')[0]);
+  const [viewYear, setViewYear] = useState(() => clampYear(+(value || todayIso()).split('-')[0]));
   const [viewMonth, setViewMonth] = useState(() => +(value || todayIso()).split('-')[1] - 1);
+  const [yearScrollTop, setYearScrollTop] = useState(0);
   const [coords, setCoords] = useState({ top: 0, left: 0, width: 320 });
 
   const rootRef = useRef(null);
   const popRef = useRef(null);
   const monthWheelRef = useRef(null);
   const yearWheelRef = useRef(null);
+  const scrollTimerRef = useRef(null);
+  const currentToday = todayIso();
+
+  useEffect(() => () => clearTimeout(scrollTimerRef.current), []);
 
   useEffect(() => {
     setText(isoToBr(value));
     if (value) {
       const [y, m] = value.split('-').map(Number);
       setDraftIso(value);
-      setViewYear(y);
+      setViewYear(clampYear(y));
       setViewMonth(m - 1);
     }
   }, [value]);
@@ -886,10 +905,10 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   };
 
   const openPicker = () => {
-    const base = value || todayIso();
+    const base = value || currentToday;
     const [y, m] = base.split('-').map(Number);
     setDraftIso(base);
-    setViewYear(y);
+    setViewYear(clampYear(y));
     setViewMonth(m - 1);
     setWheelMode(false);
     updatePosition();
@@ -919,15 +938,80 @@ function DesktopAndroidDatePicker({ value, onChange }) {
 
   useEffect(() => {
     if (!open || !wheelMode) return;
-    const itemH = 40;
+    const middleCycleOffset = Math.floor(IOS_WHEEL_CYCLES / 2) * 12;
     if (monthWheelRef.current) {
-      monthWheelRef.current.scrollTop = viewMonth * itemH;
+      monthWheelRef.current.scrollTop = (middleCycleOffset + viewMonth) * IOS_WHEEL_ITEM_HEIGHT;
     }
-    const yIdx = IOS_YEARS.indexOf(viewYear);
-    if (yearWheelRef.current && yIdx >= 0) {
-      yearWheelRef.current.scrollTop = yIdx * itemH;
+    const safeYear = clampYear(viewYear);
+    const yTop = (safeYear - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT;
+    if (yearWheelRef.current) {
+      yearWheelRef.current.scrollTop = yTop;
     }
-  }, [open, wheelMode, viewMonth, viewYear]);
+    setYearScrollTop(yTop);
+  }, [open, wheelMode]);
+
+  const getDaysInMonth = (year, monthIdx) => {
+    const dt = new Date(0, monthIdx + 1, 0);
+    dt.setFullYear(year);
+    return dt.getDate();
+  };
+
+  const applyMonthSelection = (monthIdx, targetCycleIndex = null) => {
+    const normalized = ((monthIdx % 12) + 12) % 12;
+    setViewMonth(normalized);
+    const maxD = getDaysInMonth(viewYear, normalized);
+    const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
+    setDraftIso(toIso(viewYear, normalized + 1, curD));
+
+    if (monthWheelRef.current && targetCycleIndex !== null) {
+      monthWheelRef.current.scrollTo({
+        top: targetCycleIndex * IOS_WHEEL_ITEM_HEIGHT,
+        behavior: 'smooth',
+      });
+    }
+  };
+
+  const handleMonthScroll = () => {
+    if (!monthWheelRef.current) return;
+    clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      const el = monthWheelRef.current;
+      if (!el) return;
+      const rawIdx = Math.round(el.scrollTop / IOS_WHEEL_ITEM_HEIGHT);
+      const clampedIdx = Math.max(0, Math.min(IOS_WHEEL_ITEMS.length - 1, rawIdx));
+      const normalized = clampedIdx % 12;
+      setViewMonth(normalized);
+      const maxD = getDaysInMonth(viewYear, normalized);
+      const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
+      setDraftIso(toIso(viewYear, normalized + 1, curD));
+
+      if (clampedIdx < 12 || clampedIdx >= IOS_WHEEL_ITEMS.length - 12) {
+        const recentered = Math.floor(IOS_WHEEL_CYCLES / 2) * 12 + normalized;
+        el.scrollTop = recentered * IOS_WHEEL_ITEM_HEIGHT;
+      }
+    }, 90);
+  };
+
+  const handleYearScroll = () => {
+    if (!yearWheelRef.current) return;
+    const currentTop = yearWheelRef.current.scrollTop;
+    setYearScrollTop(currentTop);
+
+    clearTimeout(scrollTimerRef.current);
+    scrollTimerRef.current = setTimeout(() => {
+      const el = yearWheelRef.current;
+      if (!el) return;
+      const idx = Math.max(
+        0,
+        Math.min(IOS_YEAR_COUNT - 1, Math.round(el.scrollTop / IOS_WHEEL_ITEM_HEIGHT))
+      );
+      const yr = IOS_YEAR_MIN + idx;
+      setViewYear(yr);
+      const maxD = getDaysInMonth(yr, viewMonth);
+      const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
+      setDraftIso(toIso(yr, viewMonth + 1, curD));
+    }, 90);
+  };
 
   const handleTextChange = (e) => {
     const masked = maskBr(e.target.value);
@@ -936,7 +1020,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
     if (parsed) {
       const [y, m] = parsed.split('-').map(Number);
       setDraftIso(parsed);
-      setViewYear(y);
+      setViewYear(clampYear(y));
       setViewMonth(m - 1);
       onChange(parsed);
     }
@@ -952,7 +1036,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
     const t = todayIso();
     const [y, m] = t.split('-').map(Number);
     setDraftIso(t);
-    setViewYear(y);
+    setViewYear(clampYear(y));
     setViewMonth(m - 1);
     setText(isoToBr(t));
     onChange(t);
@@ -960,17 +1044,35 @@ function DesktopAndroidDatePicker({ value, onChange }) {
   };
 
   const stepMonth = (delta) => {
-    const dt = new Date(viewYear, viewMonth + delta, 1);
-    setViewYear(dt.getFullYear());
-    setViewMonth(dt.getMonth());
+    const totalMonths = viewYear * 12 + viewMonth + delta;
+    const nextYear = clampYear(Math.floor(totalMonths / 12));
+    const nextMonth = ((totalMonths % 12) + 12) % 12;
+    setViewYear(nextYear);
+    setViewMonth(nextMonth);
   };
 
-  const firstWeekday = new Date(viewYear, viewMonth, 1).getDay();
-  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+  const firstWeekday = (() => {
+    const dt = new Date(0, viewMonth, 1);
+    dt.setFullYear(viewYear);
+    return dt.getDay();
+  })();
+  const daysInMonth = getDaysInMonth(viewYear, viewMonth);
   const cells = [
     ...Array.from({ length: firstWeekday }, () => null),
     ...Array.from({ length: daysInMonth }, (_, i) => i + 1),
   ];
+
+  const centerYearIdx = Math.max(
+    0,
+    Math.min(IOS_YEAR_COUNT - 1, Math.round(yearScrollTop / IOS_WHEEL_ITEM_HEIGHT))
+  );
+  const yearOverscan = 6;
+  const startYearIdx = Math.max(0, centerYearIdx - yearOverscan);
+  const endYearIdx = Math.min(IOS_YEAR_COUNT - 1, centerYearIdx + yearOverscan);
+  const visibleYears = [];
+  for (let i = startYearIdx; i <= endYearIdx; i++) {
+    visibleYears.push(IOS_YEAR_MIN + i);
+  }
 
   return (
     <div ref={rootRef} className="relative w-full min-w-0">
@@ -990,43 +1092,48 @@ function DesktopAndroidDatePicker({ value, onChange }) {
           aria-label="Abrir calendário"
           className="px-2.5 py-2 text-slate-400 hover:text-white shrink-0"
         >
-          <Calendar size={16} />
+          <Calendar size={16} strokeWidth={1.75} />
         </button>
       </div>
 
       {open && typeof document !== 'undefined' && createPortal(
         <div
           ref={popRef}
-          style={{ top: coords.top, left: coords.left, width: coords.width }}
+          style={{
+            top: coords.top,
+            left: coords.left,
+            width: coords.width,
+            fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", Inter, sans-serif',
+          }}
           className="fixed z-[130] rounded-[28px] bg-[#232634]/95 backdrop-blur-xl border border-white/10 shadow-2xl p-4 text-slate-100 select-none"
         >
           <div className="flex items-center justify-between mb-3 px-1">
             <button
               type="button"
               onClick={() => setWheelMode((w) => !w)}
-              className="flex items-center gap-1 text-base font-semibold text-white hover:text-sky-300 transition"
+              className="flex items-center gap-1 text-[17px] font-semibold tracking-[-0.015em] text-white hover:text-sky-300 transition"
             >
               <span>{IOS_MONTHS[viewMonth]} de {viewYear}</span>
-              <span className="text-sky-400 text-sm">{wheelMode ? '⌄' : '›'}</span>
+              <span className="text-sky-400 text-base leading-none">{wheelMode ? '⌄' : '›'}</span>
             </button>
 
             {!wheelMode && (
-              <div className="flex items-center gap-2 text-sky-400">
+              <div className="flex items-center gap-1.5 text-sky-400">
                 <button
                   type="button"
                   onClick={() => stepMonth(-1)}
                   aria-label="Mês anterior"
-                  className="p-1.5 rounded-full hover:bg-white/10"
+                  className="p-1.5 rounded-full hover:bg-white/10 transition"
                 >
-                  <ChevronLeft size={18} />
+                  <ChevronLeft size={19} strokeWidth={1.85} />
                 </button>
                 <button
                   type="button"
                   onClick={() => stepMonth(1)}
                   aria-label="Próximo mês"
-                  className="p-1.5 rounded-full hover:bg-white/10"
+                  className="p-1.5 rounded-full hover:bg-white/10 transition"
                 >
-                  <ChevronRight size={18} />
+                  <ChevronRight size={19} strokeWidth={1.85} />
                 </button>
               </div>
             )}
@@ -1034,24 +1141,27 @@ function DesktopAndroidDatePicker({ value, onChange }) {
 
           {!wheelMode ? (
             <>
-              <div className="grid grid-cols-7 text-center text-[11px] font-medium text-slate-400 mb-2">
+              <div className="grid grid-cols-7 text-center text-[11px] font-semibold tracking-[0.04em] text-slate-400 mb-2">
                 {IOS_WEEKDAYS.map((d) => (
                   <div key={d}>{d}</div>
                 ))}
               </div>
-              <div className="grid grid-cols-7 gap-y-1 text-center text-sm">
+              <div className="grid grid-cols-7 gap-y-1 text-center text-[15px] tracking-[-0.01em]">
                 {cells.map((day, idx) => {
                   if (!day) return <div key={`e-${idx}`} className="h-9" />;
                   const iso = toIso(viewYear, viewMonth + 1, day);
-                  const selected = iso === draftIso;
+                  const isSelected = iso === draftIso;
+                  const isToday = iso === currentToday;
                   return (
                     <button
                       key={iso}
                       type="button"
                       onClick={() => setDraftIso(iso)}
                       className={`mx-auto h-9 w-9 rounded-full flex items-center justify-center transition tabular-nums ${
-                        selected
-                          ? 'bg-white text-slate-950 font-bold shadow'
+                        isSelected
+                          ? 'bg-white text-slate-950 font-semibold shadow'
+                          : isToday
+                          ? 'bg-sky-400/20 text-sky-300 font-semibold ring-1 ring-sky-400/40'
                           : 'text-slate-100 hover:bg-white/10'
                       }`}
                     >
@@ -1067,48 +1177,65 @@ function DesktopAndroidDatePicker({ value, onChange }) {
 
               <div
                 ref={monthWheelRef}
+                onScroll={handleMonthScroll}
                 className="overflow-y-auto snap-y snap-mandatory py-[90px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
               >
-                {IOS_MONTHS.map((m, idx) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => {
-                      setViewMonth(idx);
-                      const maxD = new Date(viewYear, idx + 1, 0).getDate();
-                      const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
-                      setDraftIso(toIso(viewYear, idx + 1, curD));
-                    }}
-                    className={`w-full h-10 snap-center flex items-center justify-center text-base transition ${
-                      idx === viewMonth ? 'text-white font-semibold' : 'text-slate-400'
-                    }`}
-                  >
-                    {m}
-                  </button>
-                ))}
+                {IOS_WHEEL_ITEMS.map((item) => {
+                  const isCurrent = item.month === viewMonth;
+                  return (
+                    <button
+                      key={item.index}
+                      type="button"
+                      onClick={() => applyMonthSelection(item.month, item.index)}
+                      className={`w-full h-10 snap-center flex items-center justify-center text-[17px] tracking-[-0.015em] transition ${
+                        isCurrent ? 'text-white font-semibold' : 'text-slate-400/80'
+                      }`}
+                    >
+                      {item.label}
+                    </button>
+                  );
+                })}
               </div>
 
               <div
                 ref={yearWheelRef}
-                className="overflow-y-auto snap-y snap-mandatory py-[90px] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                onScroll={handleYearScroll}
+                style={{ height: IOS_WHEEL_VIEWPORT_HEIGHT }}
+                className="overflow-y-auto snap-y snap-mandatory [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
               >
-                {IOS_YEARS.map((y) => (
-                  <button
-                    key={y}
-                    type="button"
-                    onClick={() => {
-                      setViewYear(y);
-                      const maxD = new Date(y, viewMonth + 1, 0).getDate();
-                      const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
-                      setDraftIso(toIso(y, viewMonth + 1, curD));
-                    }}
-                    className={`w-full h-10 snap-center flex items-center justify-center text-base tabular-nums transition ${
-                      y === viewYear ? 'text-white font-semibold' : 'text-slate-400'
-                    }`}
-                  >
-                    {y}
-                  </button>
-                ))}
+                <div
+                  style={{
+                    paddingTop: IOS_WHEEL_PADDING + startYearIdx * IOS_WHEEL_ITEM_HEIGHT,
+                    paddingBottom:
+                      IOS_WHEEL_PADDING + (IOS_YEAR_COUNT - 1 - endYearIdx) * IOS_WHEEL_ITEM_HEIGHT,
+                  }}
+                >
+                  {visibleYears.map((y) => (
+                    <button
+                      key={y}
+                      type="button"
+                      onClick={() => {
+                        const safeY = clampYear(y);
+                        setViewYear(safeY);
+                        const maxD = getDaysInMonth(safeY, viewMonth);
+                        const curD = Math.min(+draftIso.split('-')[2] || 1, maxD);
+                        setDraftIso(toIso(safeY, viewMonth + 1, curD));
+                        if (yearWheelRef.current) {
+                          yearWheelRef.current.scrollTo({
+                            top: (safeY - IOS_YEAR_MIN) * IOS_WHEEL_ITEM_HEIGHT,
+                            behavior: 'smooth',
+                          });
+                        }
+                      }}
+                      style={{ height: IOS_WHEEL_ITEM_HEIGHT }}
+                      className={`w-full snap-center flex items-center justify-center text-[17px] tracking-[-0.015em] tabular-nums transition ${
+                        y === viewYear ? 'text-white font-semibold' : 'text-slate-400/80'
+                      }`}
+                    >
+                      {y}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
           )}
@@ -1127,7 +1254,7 @@ function DesktopAndroidDatePicker({ value, onChange }) {
               aria-label="Confirmar data"
               className="h-11 w-11 rounded-full bg-sky-400 hover:bg-sky-300 text-slate-950 flex items-center justify-center shadow-lg transition"
             >
-              ✓
+              <Check size={20} strokeWidth={2.5} />
             </button>
           </div>
         </div>,
