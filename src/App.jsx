@@ -795,6 +795,404 @@ const FormattedText = ({ text }) => {
   );
 };
 
+const CALENDAR_MONTHS = [
+  'Janeiro', 'Fevereiro', 'Março', 'Abril', 'Maio', 'Junho',
+  'Julho', 'Agosto', 'Setembro', 'Outubro', 'Novembro', 'Dezembro'
+];
+const CALENDAR_MONTHS_SHORT = [
+  'Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun',
+  'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'
+];
+const CALENDAR_WEEKDAYS = ['D', 'S', 'T', 'Q', 'Q', 'S', 'S'];
+
+const toLocalIso = (y, m, d) =>
+  `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+
+const getTodayLocalIso = () => {
+  const now = new Date();
+  return toLocalIso(now.getFullYear(), now.getMonth() + 1, now.getDate());
+};
+
+const isoToBr = (iso) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso || '')) return '';
+  const [y, m, d] = iso.split('-');
+  return `${d}/${m}/${y}`;
+};
+
+const parseBrToIso = (br) => {
+  const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(br || '');
+  if (!match) return null;
+  const d = Number(match[1]);
+  const m = Number(match[2]);
+  const y = Number(match[3]);
+  if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
+  return toLocalIso(y, m, d);
+};
+
+const maskBrDate = (raw) => {
+  const digits = raw.replace(/\D/g, '').slice(0, 8);
+  if (digits.length <= 2) return digits;
+  if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+  return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
+};
+
+const ModernDatePicker = ({ value, onChange }) => {
+  const todayIso = getTodayLocalIso();
+  const initialIso = /^\d{4}-\d{2}-\d{2}$/.test(value || '') ? value : todayIso;
+  const [initY, initM] = initialIso.split('-').map(Number);
+
+  const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState('days'); // 'days' | 'months' | 'years'
+  const [text, setText] = useState(isoToBr(value));
+  const [invalid, setInvalid] = useState(false);
+  const [viewYear, setViewYear] = useState(initY);
+  const [viewMonth, setViewMonth] = useState(initM - 1);
+  const [yearPageStart, setYearPageStart] = useState(initY - 9);
+  const wrapRef = useRef(null);
+
+  useEffect(() => {
+    setText(isoToBr(value));
+    setInvalid(false);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value || '')) {
+      const [y, m] = value.split('-').map(Number);
+      setViewYear(y);
+      setViewMonth(m - 1);
+    }
+  }, [value]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (e) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
+    };
+    const handleKey = (e) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', handleOutside);
+    document.addEventListener('keydown', handleKey);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutside);
+      document.removeEventListener('keydown', handleKey);
+    };
+  }, [open]);
+
+  const toggleOpen = () => {
+    if (!open) {
+      const baseIso = /^\d{4}-\d{2}-\d{2}$/.test(value || '') ? value : todayIso;
+      const [y, m] = baseIso.split('-').map(Number);
+      setViewYear(y);
+      setViewMonth(m - 1);
+      setYearPageStart(y - 9);
+      setMode('days');
+    }
+    setOpen((prev) => !prev);
+  };
+
+  const handleInputChange = (e) => {
+    const masked = maskBrDate(e.target.value);
+    setText(masked);
+    if (masked.length === 10) {
+      const iso = parseBrToIso(masked);
+      if (iso) {
+        setInvalid(false);
+        const [y, m] = iso.split('-').map(Number);
+        setViewYear(y);
+        setViewMonth(m - 1);
+        onChange(iso);
+      } else {
+        setInvalid(true);
+      }
+    } else {
+      setInvalid(false);
+    }
+  };
+
+  const handleBlur = () => {
+    if (text === '') {
+      setText(isoToBr(value));
+      setInvalid(false);
+      return;
+    }
+    const iso = parseBrToIso(text);
+    if (iso) {
+      setInvalid(false);
+      if (iso !== value) onChange(iso);
+    } else {
+      setText(isoToBr(value));
+      setInvalid(false);
+    }
+  };
+
+  const selectDate = (iso) => {
+    onChange(iso);
+    setText(isoToBr(iso));
+    setInvalid(false);
+    const [y, m] = iso.split('-').map(Number);
+    setViewYear(y);
+    setViewMonth(m - 1);
+    setOpen(false);
+  };
+
+  const handlePrev = () => {
+    if (mode === 'days') {
+      if (viewMonth === 0) {
+        setViewMonth(11);
+        setViewYear((y) => y - 1);
+      } else {
+        setViewMonth((m) => m - 1);
+      }
+    } else if (mode === 'months') {
+      setViewYear((y) => y - 1);
+    } else {
+      setYearPageStart((s) => s - 12);
+    }
+  };
+
+  const handleNext = () => {
+    if (mode === 'days') {
+      if (viewMonth === 11) {
+        setViewMonth(0);
+        setViewYear((y) => y + 1);
+      } else {
+        setViewMonth((m) => m + 1);
+      }
+    } else if (mode === 'months') {
+      setViewYear((y) => y + 1);
+    } else {
+      setYearPageStart((s) => s + 12);
+    }
+  };
+
+  const firstDay = new Date(viewYear, viewMonth, 1).getDay();
+  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+  const daysInPrev = new Date(viewYear, viewMonth, 0).getDate();
+  const cells = [];
+
+  for (let i = firstDay - 1; i >= 0; i--) {
+    const d = daysInPrev - i;
+    const prevM = viewMonth === 0 ? 11 : viewMonth - 1;
+    const prevY = viewMonth === 0 ? viewYear - 1 : viewYear;
+    cells.push({ day: d, iso: toLocalIso(prevY, prevM + 1, d), current: false });
+  }
+  for (let d = 1; d <= daysInMonth; d++) {
+    cells.push({ day: d, iso: toLocalIso(viewYear, viewMonth + 1, d), current: true });
+  }
+  let nextDay = 1;
+  while (cells.length % 7 !== 0) {
+    const nextM = viewMonth === 11 ? 0 : viewMonth + 1;
+    const nextY = viewMonth === 11 ? viewYear + 1 : viewYear;
+    cells.push({ day: nextDay, iso: toLocalIso(nextY, nextM + 1, nextDay), current: false });
+    nextDay++;
+  }
+
+  return (
+    <div ref={wrapRef} className="relative w-full max-w-full min-w-0">
+      <div
+        className={`flex items-center w-full max-w-full min-w-0 box-border bg-slate-950 border rounded-lg transition-colors ${
+          invalid ? 'border-rose-500' : open ? 'border-rose-600' : 'border-slate-700 focus-within:border-rose-600'
+        }`}
+      >
+        <input
+          type="text"
+          inputMode="numeric"
+          placeholder="DD/MM/AAAA"
+          maxLength={10}
+          value={text}
+          onChange={handleInputChange}
+          onBlur={handleBlur}
+          className="w-full flex-1 min-w-0 bg-transparent px-3 py-2 text-white text-sm placeholder:text-slate-500 focus:outline-none tabular-nums"
+        />
+        <button
+          type="button"
+          onClick={toggleOpen}
+          aria-label="Abrir calendário"
+          title="Escolher no calendário"
+          className="shrink-0 px-3 py-2 text-slate-400 hover:text-rose-400 transition-colors focus:outline-none"
+        >
+          <Calendar size={16} />
+        </button>
+      </div>
+
+      {invalid && (
+        <p className="text-[11px] text-rose-400 mt-1">Data inválida. Use o formato DD/MM/AAAA.</p>
+      )}
+
+      {open && (
+        <div className="absolute left-0 right-0 mt-1.5 z-50 w-full max-w-[340px] bg-slate-900 border border-slate-700 rounded-xl shadow-2xl p-3">
+          <div className="flex items-center justify-between gap-1 mb-2.5">
+            <button
+              type="button"
+              onClick={handlePrev}
+              aria-label="Anterior"
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              <ChevronLeft size={16} />
+            </button>
+
+            <div className="flex items-center gap-1 min-w-0">
+              {mode === 'days' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setMode('months')}
+                    className="px-2 py-1 rounded-md text-sm font-bold text-white hover:bg-slate-800 transition-colors"
+                  >
+                    {CALENDAR_MONTHS[viewMonth]}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setYearPageStart(viewYear - 9);
+                      setMode('years');
+                    }}
+                    className="px-2 py-1 rounded-md text-sm font-bold text-slate-300 hover:bg-slate-800 hover:text-white transition-colors tabular-nums"
+                  >
+                    {viewYear}
+                  </button>
+                </>
+              )}
+              {mode === 'months' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setYearPageStart(viewYear - 9);
+                    setMode('years');
+                  }}
+                  className="px-2 py-1 rounded-md text-sm font-bold text-white hover:bg-slate-800 transition-colors tabular-nums"
+                >
+                  {viewYear}
+                </button>
+              )}
+              {mode === 'years' && (
+                <span className="text-sm font-bold text-white tabular-nums">
+                  {yearPageStart} – {yearPageStart + 11}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleNext}
+              aria-label="Próximo"
+              className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-300 hover:bg-slate-800 hover:text-white transition-colors"
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
+
+          {mode === 'days' && (
+            <>
+              <div className="grid grid-cols-7 gap-0.5 mb-1">
+                {CALENDAR_WEEKDAYS.map((wd, idx) => (
+                  <div
+                    key={idx}
+                    className="h-6 flex items-center justify-center text-[11px] font-semibold text-slate-500"
+                  >
+                    {wd}
+                  </div>
+                ))}
+              </div>
+              <div className="grid grid-cols-7 gap-0.5">
+                {cells.map((cell) => {
+                  const isSelected = cell.iso === value;
+                  const isToday = cell.iso === todayIso;
+                  return (
+                    <button
+                      key={cell.iso}
+                      type="button"
+                      onClick={() => selectDate(cell.iso)}
+                      className={`h-8 w-full rounded-lg text-xs flex items-center justify-center transition-colors tabular-nums ${
+                        isSelected
+                          ? 'bg-rose-600 text-white font-bold shadow-sm hover:bg-rose-500'
+                          : isToday
+                          ? 'border border-rose-500/60 text-rose-400 font-semibold hover:bg-slate-800'
+                          : cell.current
+                          ? 'text-slate-200 hover:bg-slate-800'
+                          : 'text-slate-600 hover:bg-slate-800/70'
+                      }`}
+                    >
+                      {cell.day}
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+
+          {mode === 'months' && (
+            <div className="grid grid-cols-3 gap-1.5 py-1">
+              {CALENDAR_MONTHS_SHORT.map((name, idx) => {
+                const isActive = idx === viewMonth;
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    onClick={() => {
+                      setViewMonth(idx);
+                      setMode('days');
+                    }}
+                    className={`py-2 rounded-lg text-xs font-semibold transition-colors ${
+                      isActive
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-200 hover:bg-slate-800'
+                    }`}
+                  >
+                    {name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {mode === 'years' && (
+            <div className="grid grid-cols-3 gap-1.5 py-1">
+              {Array.from({ length: 12 }, (_, i) => yearPageStart + i).map((yr) => {
+                const isActive = yr === viewYear;
+                return (
+                  <button
+                    key={yr}
+                    type="button"
+                    onClick={() => {
+                      setViewYear(yr);
+                      setMode('months');
+                    }}
+                    className={`py-2 rounded-lg text-xs font-semibold transition-colors tabular-nums ${
+                      isActive
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-200 hover:bg-slate-800'
+                    }`}
+                  >
+                    {yr}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 mt-2.5 pt-2 border-t border-slate-800">
+            <button
+              type="button"
+              onClick={() => selectDate(todayIso)}
+              className="text-xs font-semibold text-rose-400 hover:text-rose-300 px-2 py-1 rounded-md hover:bg-slate-800 transition-colors"
+            >
+              Hoje
+            </button>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="text-xs font-medium text-slate-400 hover:text-white px-2 py-1 rounded-md hover:bg-slate-800 transition-colors"
+            >
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [currentView, setCurrentView] = useState('home');
@@ -3432,18 +3830,7 @@ export default function App() {
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Data que assistiu</label>
-                      <input
-                        type="date"
-                        value={dateWatched}
-                        onChange={(e) => setDateWatched(e.target.value)}
-                        onClick={(e) => {
-                          try {
-                            e.currentTarget.showPicker?.();
-                          } catch {}
-                        }}
-                        style={{ colorScheme: 'dark' }}
-                        className="w-full max-w-full min-w-0 box-border cursor-pointer bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-rose-600"
-                      />
+                      <ModernDatePicker value={dateWatched} onChange={setDateWatched} />
                     </div>
                     <div className="mb-3">
                       <label className="block text-xs text-slate-400 mb-1">Onde assistiu?</label>
